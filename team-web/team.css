@@ -1,0 +1,40 @@
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: #f5f7f9; color: #1b2934; font: 16px/1.5 system-ui, sans-serif; }
+header { min-height: 52px; border-bottom: 1px solid #dce3e7; background: white; display: flex; align-items: center; gap: 12px; padding: 10px max(18px, calc((100% - 1100px) / 2)); }
+#account { margin-left: auto; }
+main { max-width: 1100px; margin: 0 auto; padding: 18px; }
+#workspace { display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 16px; align-items: start; }
+#auth, aside, #project { background: white; border: 1px solid #dde4e8; border-radius: 10px; padding: 20px; }
+#auth { max-width: 460px; margin: 24px auto; }
+label { display: block; margin: 6px 0 9px; font-weight: 600; }
+input, textarea, select, button { font: inherit; border: 1px solid #b0bdc8; border-radius: 5px; padding: 5px 8px; }
+input, textarea { display: block; width: 100%; margin-top: 4px; }
+textarea { resize: vertical; min-height: 72px; }
+button { cursor: pointer; color: #124256; background: #f2f8fb; }
+button[aria-current=true], button[type=submit] { background: #164e63; color: white; }
+ul { list-style: none; padding: 0; }
+li { padding: 6px 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+li + li { border-top: 1px solid #e8edef; }
+li button, li select { margin: 3px 0 3px 8px; }
+h1, h2 { margin: 0 0 10px; }
+form + form, ul + h2, form + h2, #manage + h2, details { margin-top: 20px; }
+#feedback { margin: 0 0 12px; min-height: 1.5em; }
+#invitation { overflow-wrap: anywhere; }
+#invitation + h2 { margin-top: 20px; }
+#connector-secret { border: 1px solid #e3c98a; background: #fffaf0; border-radius: 8px; padding: 10px 12px; margin: 8px 0; }
+#connector-secret p { margin: 0 0 6px; }
+#connector-token { display: block; margin: 0 0 8px; padding: 6px 8px; background: white; border: 1px solid #dce3e7; border-radius: 5px; font-family: ui-monospace, monospace; overflow-wrap: anywhere; user-select: all; }
+#connector-secret button + button { margin-left: 8px; }
+#reminders { border: 1px solid #e3c98a; background: #fffaf0; border-radius: 8px; padding: 12px 14px; margin-bottom: 18px; }
+#pending-summary { margin: 0 0 6px; font-weight: 600; }
+#reminder-list { margin: 0 0 8px; }
+#ai-chat, #boss { border: 1px solid #cfdce4; border-radius: 8px; padding: 12px 14px; margin-bottom: 18px; }
+.hint { margin: 0 0 8px; color: #4a5d6b; font-size: 14px; }
+h3 { margin: 12px 0 6px; font-size: 17px; }
+.boss-round { border-top: 1px solid #e3e9ec; margin-top: 10px; padding-top: 8px; }
+.boss-round p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 6px; }
+.boss-round label { font-weight: 400; white-space: pre-wrap; }
+.boss-round input[type=checkbox] { margin-right: 6px; }
+#boss-toggle, #boss-plan { margin: 6px 0; }
+@media (max-width: 700px) { #workspace { grid-template-columns: minmax(0, 1fr); } }

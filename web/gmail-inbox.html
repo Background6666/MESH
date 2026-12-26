@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MESH · Gmail 来信</title>
+  <link rel="stylesheet" href="/studio.css">
+  <link rel="stylesheet" href="/gmail-inbox.css">
+</head>
+<body class="mail-page">
+  <main class="mail-main">
+    <header class="mail-header">
+      <a class="btn" href="/" id="mail-home">返回 MESH</a>
+      <h1 id="mail-title">连接中心</h1>
+      <span id="mail-live" role="status" aria-live="polite"></span>
+    </header>
+    <nav class="mail-tabs" aria-label="Gmail">
+      <button type="button" class="btn" id="mail-accounts-tab">账号</button>
+      <button type="button" class="btn" id="mail-inbox-tab">收件箱</button>
+      <button type="button" class="btn" id="mail-rules-tab">自动化</button>
+    </nav>
+    <div id="mail-content"></div>
+    <aside id="mail-detail" class="mail-card" hidden></aside>
+  </main>
+  <script type="module" src="/gmail-inbox.js"></script>
+</body>
+</html>

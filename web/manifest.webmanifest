@@ -1,0 +1,26 @@
+{
+  "name": "MESH · 脉思",
+  "short_name": "MESH 脉思",
+  "description": "MESH · 脉思（Multi-AI Empowering Simple Human-work）移动控制台 · 局域网安全配对与多模型协作",
+  "start_url": "/mobile",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#fafdfa",
+  "theme_color": "#157a4e",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/icons/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/apple-touch-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

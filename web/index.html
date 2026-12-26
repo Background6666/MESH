@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>MESH · 脉思 · 多 AI 协同工作台</title>
+  <link rel="icon" type="image/png" href="/icons/apple-touch-icon.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="/studio.css">
+</head>
+<body>
+  <div id="mesh-splash" class="mesh-splash" role="status" aria-live="polite" aria-label="MESH 脉思 加载中">
+    <div class="mesh-splash-inner">
+      <div class="mesh-splash-stage">
+        <img class="mesh-splash-mark" src="/icons/apple-touch-icon.png" alt="MESH 脉思" width="208" height="208">
+        <svg class="mesh-splash-orbit" id="mesh-splash-orbit" viewBox="0 0 240 240" aria-hidden="true">
+          <defs>
+            <filter id="meshOrbSharp" x="-120%" y="-120%" width="340%" height="340%">
+              <feGaussianBlur stdDeviation="2.4" result="blur"/>
+              <feMerge>
+                <feMergeNode in="blur"/>
+                <feMergeNode in="SourceGraphic"/>
+              </feMerge>
+            </filter>
+            <filter id="meshOrbBack" x="-160%" y="-160%" width="420%" height="420%">
+              <feGaussianBlur stdDeviation="4.6"/>
+            </filter>
+          </defs>
+          <g id="mesh-splash-nodes">
+            <g data-node="0"><circle class="mesh-n-ring" cx="120.3" cy="111.9" r="9.5" fill="none" stroke="#299C76" stroke-width="1.8" opacity="0"/><circle class="mesh-n-glow" cx="120.3" cy="111.9" r="6.5" fill="#ffffff" opacity="0"/></g>
+            <g data-node="1"><circle class="mesh-n-ring" cx="84.3" cy="135.2" r="9.5" fill="none" stroke="#168055" stroke-width="1.8" opacity="0"/><circle class="mesh-n-glow" cx="84.3" cy="135.2" r="6.5" fill="#ffffff" opacity="0"/></g>
+            <g data-node="2"><circle class="mesh-n-ring" cx="120.3" cy="183.0" r="9.5" fill="none" stroke="#4BB69B" stroke-width="1.8" opacity="0"/><circle class="mesh-n-glow" cx="120.3" cy="183.0" r="6.5" fill="#ffffff" opacity="0"/></g>
+            <g data-node="3"><circle class="mesh-n-ring" cx="155.9" cy="135.8" r="9.5" fill="none" stroke="#2668CF" stroke-width="1.8" opacity="0"/><circle class="mesh-n-glow" cx="155.9" cy="135.8" r="6.5" fill="#ffffff" opacity="0"/></g>
+          </g>
+          <g id="mesh-splash-orbs"></g>
+        </svg>
+      </div>
+      <div class="mesh-wordmark-wrap" id="mesh-wordmark-wrap">
+        <svg class="mesh-wordmark-svg" viewBox="0 0 222 32" role="img" aria-label="MESH">
+          <defs>
+            <linearGradient id="meshWmM" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#0C5D3D"/><stop offset="100%" stop-color="#178157"/></linearGradient>
+            <linearGradient id="meshWmE" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#1E8B66"/><stop offset="100%" stop-color="#35AE89"/></linearGradient>
+            <linearGradient id="meshWmS" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3FA98D"/><stop offset="100%" stop-color="#60C2A8"/></linearGradient>
+            <linearGradient id="meshWmH" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#1E5AC2"/><stop offset="100%" stop-color="#387CE4"/></linearGradient>
+          </defs>
+          <path fill="url(#meshWmM)" d="M 0 30 L 0 4.5 Q 0 2 2.8 2 L 12.2 2 Q 14.3 2 15.8 4.2 L 24.5 17.2 L 33.2 4.2 Q 34.7 2 36.8 2 L 46.2 2 Q 49 2 49 4.5 L 49 30 L 38 30 L 38 14 L 27.6 28.4 Q 26.2 30 24.5 30 Q 22.8 30 21.4 28.4 L 11 14 L 11 30 Z"/>
+          <g fill="url(#meshWmE)">
+            <rect x="61" y="2" width="11.5" height="28" rx="2.2"/>
+            <rect x="61" y="2" width="42" height="7" rx="2.2"/>
+            <rect x="61" y="12.5" width="35.5" height="7" rx="2"/>
+            <rect x="61" y="23" width="42" height="7" rx="2.2"/>
+          </g>
+          <path fill="url(#meshWmS)" d="M 157 2 Q 159 2 159 4 L 159 6.8 Q 159 8.8 157 8.8 L 127.5 8.8 Q 125.8 8.8 125.8 10.4 L 125.8 11 Q 125.8 12.6 127.5 12.6 L 149.5 12.6 Q 159 12.6 159 19.6 L 159 22.8 Q 159 30 149.5 30 L 117 30 Q 115 30 115 28 L 115 25.2 Q 115 23.2 117 23.2 L 146.5 23.2 Q 148.2 23.2 148.2 21.6 L 148.2 21 Q 148.2 19.4 146.5 19.4 L 124.5 19.4 Q 115 19.4 115 12.4 L 115 9.2 Q 115 2 124.5 2 Z"/>
+          <g fill="url(#meshWmH)">
+            <rect x="172" y="2" width="11.5" height="28" rx="2.2"/>
+            <rect x="207.5" y="2" width="11.5" height="28" rx="2.2"/>
+            <rect x="178" y="12.5" width="35" height="7" rx="1.5"/>
+          </g>
+        </svg>
+      </div>
+      <div class="mesh-phrase" id="mesh-splash-phrase" aria-label="Multi-AI Empowering Simple Human-work">
+        <span class="mesh-word"><span class="mesh-init mesh-grad mesh-g1">M</span><span class="mesh-rest mesh-grad mesh-g1">ulti-AI</span></span>
+        <span class="mesh-word"><span class="mesh-init mesh-grad mesh-g2">E</span><span class="mesh-rest mesh-grad mesh-g2">mpowering</span></span>
+        <span class="mesh-word"><span class="mesh-init mesh-grad mesh-g3">S</span><span class="mesh-rest mesh-grad mesh-g3">imple</span></span>
+        <span class="mesh-word"><span class="mesh-init mesh-grad mesh-g4">H</span><span class="mesh-rest mesh-grad mesh-g4">uman-work</span></span>
+      </div>
+      <div class="mesh-splash-cn" id="mesh-splash-cn">脉思 · 多 AI 协同工作台</div>
+      <div class="mesh-splash-sub" id="mesh-splash-sub-wrap"><span class="mesh-pulse-dot"></span><span id="mesh-splash-sub">正在连接多 AI 协作脉络…</span></div>
+    </div>
+  </div>
+  <div id="global-alert-bar" class="global-alert-bar" role="alert" hidden></div>
+
+  <div class="app-shell" id="app-shell">
+    <aside class="sidebar" id="sidebar" aria-label="项目导航"></aside>
+    <div class="sidebar-scrim" id="sidebar-scrim" hidden></div>
+    <main class="main-stage" id="main" aria-live="off"></main>
+    <aside class="tools-rail" id="tools-rail" aria-label="工作台工具"></aside>
+  </div>
+
+  <div id="popover-layer"></div>
+  <div id="tour-layer" class="tour-layer" hidden></div>
+  <div id="notif-stack" class="notif-stack" aria-live="polite"></div>
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <dialog id="dialog" class="modal-dialog" aria-labelledby="dialog-title">
+    <div id="dialog-body"></div>
+    <div id="modal-toast" class="toast modal-toast" role="status" hidden></div>
+  </dialog>
+
+  <script src="/i18n-boot.js"></script>
+  <script src="/studio.js" type="module"></script>
+</body>
+</html>

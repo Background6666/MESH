@@ -1,0 +1,18 @@
+{
+  "name": "ai-studio",
+  "version": "1.8.20-beta.1",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node start-beta.mjs",
+    "cli": "node src/cli.ts",
+    "beta": "node start-beta.mjs",
+    "test:beta": "node --test --test-concurrency=1 test/preview-beta.test.ts test/adaptive-routing.test.ts test/beta-recovery.test.ts test/session-context.test.ts test/lean-context.test.ts test/context-reuse.test.ts test/handoff-mcp.test.ts test/routing-budget.test.ts test/run-usage.test.ts test/voice-input.test.ts test/local-godot-proof.test.ts",
+    "test": "node --test test/studio.test.ts test/agent-harness.test.ts test/planned-capabilities.test.ts",
+    "verify:static": "node test/static-audit.mjs",
+    "verify": "node test/verify-all.mjs --fast"
+  }
+}
