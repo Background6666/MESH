@@ -67,7 +67,7 @@ Keep the local port private. Leave credentials, project conversations, the data 
 
 This Windows source preview does not include a native installer, mobile build project, or remote relay deployment package.
 
-To [report a problem](https://github.com/jinghong17289-cmd/MESH/issues), include your Windows and Node.js versions, how you connected the model, the shortest steps to reproduce the problem, and what you expected to happen.
+To [report a problem](https://github.com/Background6666/MESH/issues), include your Windows and Node.js versions, how you connected the model, the shortest steps to reproduce the problem, and what you expected to happen.
 
 ## Credits
 
