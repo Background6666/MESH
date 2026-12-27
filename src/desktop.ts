@@ -1,5 +1,6 @@
 import { inspectSessions, saveSharedNote, startLinkedDevelopment } from './session-board.ts';
 import { accountReadiness } from './account-readiness.ts';
+import { checkClaudeProjectRuntime, localProjectGate, withProjectStatus } from './project-native.ts';
 import { diagnoseClaudeRuntime } from './agent-diagnostics.ts';
 import { buildDiagnosticExport } from './diagnostic-export.ts';
 import { createServer, request } from 'node:http';
@@ -80,20 +81,27 @@ async function enableHarnessRoute() {
     const { wslHarnessTransport } = await import('./agent-sandbox-wsl.ts');
     const runtime = new HarnessRuntime({
       transport: wslHarnessTransport(distro),
+      verifyClaude: signal => checkClaudeProjectRuntime(distro, signal),
       evidence: provider => agentChecks.probeEvidence(provider),
       audit: receipt => { try { studio.store.event('HARNESS_RECEIPT', receipt); } catch {} },
     });
     harnessRuntime = runtime;
+    studio.claudeProjectGate = localProjectGate(agentChecks, runtime);
+    studio.prepareAcpProject = async (provider, signal) => { await runtime.grant(provider, 'execute', signal); };
     setNativeHarnessRoute(runtime.route());
     sandboxAcp = runtime.acpRoute();
   }
   if (hostDsh) {
     const sandbox = sandboxAcp;
+    // A local catalog does not authorize a model call. A checked ACP session must stay on its sandbox.
+    const useCatalog = (provider: string) => provider === 'deepseek-harness' && !agentChecks.probeEvidence(provider);
     setAcpHarnessRoute({
-      availability: (provider, signal) => provider === 'deepseek-harness' || !sandbox ? hostDsh.availability(provider, signal) : sandbox.availability(provider, signal),
-      catalog: (provider, signal) => provider === 'deepseek-harness' || !sandbox ? hostDsh.catalog(provider, signal) : sandbox.catalog(provider, signal),
-      run: (provider, input) => provider === 'deepseek-harness' || !sandbox ? hostDsh.run(provider, input) : sandbox.run(provider, input),
-      nativeTools: provider => hostDsh.nativeTools?.(provider) === true,
+      availability: (provider, signal) => !sandbox || useCatalog(provider) ? hostDsh.availability(provider, signal) : sandbox.availability(provider, signal),
+      catalog: (provider, signal) => !sandbox || useCatalog(provider) ? hostDsh.catalog(provider, signal) : sandbox.catalog(provider, signal),
+      run: (provider, input) => {
+        if (!sandbox) throw new StudioError('HARNESS_DENIED', '未配置经过验证的项目隔离环境。');
+        return sandbox.run(provider, input);
+      },
     });
   } else if (sandboxAcp) {
     setAcpHarnessRoute(sandboxAcp);
@@ -1174,7 +1182,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
       }
       if (path === '/api/agent-checks') {
         if (!local) throw new StudioError('MOBILE_HOST_ACCESS_DENIED', '请在桌面端查看执行工具检测。');
-        return json(res, agentChecks.list(configuredAgentProviders()));
+        const checks = await agentChecks.refreshFree(configuredAgentProviders());
+        return json(res, await Promise.all(checks.map(async check => ({
+          ...await withProjectStatus(check, harnessRuntime),
+          ...(['claude-code', 'codex'].includes(check.provider) && harnessRuntime ? {probeNotice: agentProbeNotice(check.provider)} : {}),
+        }))));
       }
       if (path === '/api/agent-adapters') {
         if (!local) throw new StudioError('MOBILE_HOST_ACCESS_DENIED', '请在桌面端查看执行工具适配器。');
@@ -1581,11 +1593,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
         const modelProbe = probeSpendsQuota(input.provider);
         const spendQuota = modelProbe && input.spendQuota === true;
         const checked = await agentChecks.check(input.provider, { force: input.force === true && (!modelProbe || spendQuota), spendQuota });
-        if (modelProbe && !spendQuota) return json(res, { ...checked, probeNotice: agentProbeNotice(input.provider) });
+        if (modelProbe && !spendQuota) return json(res, { ...await withProjectStatus(checked, harnessRuntime),
+          ...(['claude-code', 'codex'].includes(input.provider) && harnessRuntime ? {probeNotice: agentProbeNotice(input.provider)} : {}) });
         // New evidence may grant or withdraw the MESH-Probe native route; re-check it live, never assume.
-        if (harnessRuntime && (['codex', 'claude-code'].includes(input.provider) || isHarnessProvider(input.provider))) void harnessRuntime.warm([input.provider]);
+        if (harnessRuntime && isHarnessProvider(input.provider)) void harnessRuntime.warm([input.provider]);
         if (isHarnessProvider(input.provider)) void refreshHarnessStates(true).catch(() => {});
-        return json(res, checked);
+        return json(res, await withProjectStatus(checked, harnessRuntime));
       }
       if (path === '/api/accounts/login/start') return json(res, await studio.accounts.startLogin(input), 201);
       const cancelLogin = path.match(/^\/api\/accounts\/login\/([a-f0-9-]+)\/cancel$/);
@@ -2075,13 +2088,16 @@ export function startDesktop(options: {
         meshCore = new MeshCore(studio.store);
         loadConfiguredAdapters();
         agentChecks = new AgentChecks(studio.store.db, options.agentCheckDeps);
-        studio.agentGate = localAgentGate(agentChecks);
+        // The inventory caches by file identity, so re-check on use even immediately after upgrades.
+        studio.agentGate = localAgentGate(agentChecks, 0);
         reminders = new Reminders(studio.store.db);
         const stopServices = () => {
           iteration?.close();
           setNativeHarnessRoute(null);
           setAcpHarnessRoute(null);
           harnessRuntime = null;
+          studio.claudeProjectGate = null;
+          studio.prepareAcpProject = null;
           schedules.stop();
           triggers.stop();
           gmailInbox.close();

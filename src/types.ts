@@ -202,6 +202,7 @@ export type ModelExecution = {
   maxTurns?: number;
   maxOutputTokens?: number;
   projectOnly?: boolean;
+  requireIsolatedClaude?: boolean;
   persistSession?: boolean;
   resumeSessionId?: string | null;
   requireResume?: boolean;

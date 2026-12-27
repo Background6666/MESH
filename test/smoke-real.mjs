@@ -250,6 +250,12 @@ async function checkBrowser(ui, workspaceDir, antigravityAccountId) {
   assert.equal(smokeMcp.ceiling, 'refused');
   assert.ok(adapterView.adapters.filter(item => item.source === 'builtin').every(item => item.invocable === true));
   assert.ok(adapterView.adapters.every(item => !('executable' in item)), 'adapter view must not expose executable paths');
+  await ui.click('[data-connect-tab="codex"]');
+  await ui.wait('#dialog [data-project-native]');
+  const native = await ui.evaluate('document.querySelector("#dialog [data-project-native]").innerText');
+  assert.match(native, /项目副本/);
+  assert.match(await ui.evaluate(agentPanel), /宿主客户端/);
+  assert.ok((await api('/api/agent-checks')).some(row => row.provider === 'codex' && row.projectNative?.ready === false));
   await ui.click('[data-connect-tab=all]');
   const configCard = '[data-config-agent="smoke-acp"]';
   await until('configured agent listed as detect-only', () => ui.evaluate('Boolean(document.querySelector(' + JSON.stringify(configCard + '[data-agent-invocable="0"] .agent-check[data-agent-level]') + '))'), 30_000);

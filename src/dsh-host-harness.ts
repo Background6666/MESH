@@ -2,10 +2,8 @@
 //
 // DSH ships an official automation-only Agent Client Protocol server (`dsh --profile acp`). This module lets MESH use
 // the DSH installed on this Windows host as an ACP harness (provider 'deepseek-harness') without the MESH-Probe WSL
-// sandbox: MESH speaks ACP JSON-RPC over stdio to a fresh `dsh --profile acp` child process. Every call creates a real
-// DSH session (a new conversation in DSH's own store) under the authorized cwd; nothing is bound to an already open
-// chat, so this works for any MESH run, not just one DSH conversation. Writes happen directly in `input.workDir`
-// (the project-scoped run copy) only when the caller asked for native write-back.
+// sandbox. Catalog and platform calls each use a fresh session in a temporary directory. The host client grants
+// no tool permissions. Only the separately verified MESH-Probe route can handle project write-back.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -100,8 +98,9 @@ type AcpHandle = {
   exited(): Promise<void>;
 };
 
-// Spawns a DSH ACP server for one task. Tool permission prompts raised inside the authorized copy are allowed once;
-// client filesystem/terminal requests are refused because DSH uses its own native tools. stderr is drained.
+const clientCapabilities = { fs: { readTextFile: false, writeTextFile: false }, terminal: false };
+
+// No host session, including a catalog lookup, may obtain approval or use client filesystem/terminal methods.
 function connectDshAcp(install: DshInstall, cwd: string, timeoutMs: number, signal: AbortSignal | undefined,
   onUpdate: UpdateSink): AcpHandle {
   const child = spawn(install.exe, ['--expose-internals', install.entry, '--profile', 'acp'], {
@@ -137,15 +136,8 @@ function connectDshAcp(install: DshInstall, cwd: string, timeoutMs: number, sign
   const handleAgentRequest = (message: Rpc) => {
     const id = message.id;
     const method = String(message.method);
-    const params = objectOf(message.params);
     if (method === 'session/request_permission') {
-      const choices = (Array.isArray(params.options) ? params.options : []).map(objectOf);
-      const allow = choices.find(choice => choice.kind === 'allow_once') ?? choices.find(choice => choice.kind === 'allow_always');
-      send({ id, result: { outcome: allow && typeof allow.optionId === 'string' ? { outcome: 'selected', optionId: allow.optionId } : { outcome: 'cancelled' } } });
-      return;
-    }
-    if (method === 'fs/read_text_file' || method === 'fs/write_text_file') {
-      send({ id, error: { code: -32601, message: 'MESH host ACP client has no fs methods; use native tools.' } });
+      send({ id, result: { outcome: { outcome: 'cancelled' } } });
       return;
     }
     send({ id, error: { code: -32601, message: 'Method not available in MESH host ACP client' } });
@@ -226,7 +218,7 @@ export function createDshHostAcpRoute(env: NodeJS.ProcessEnv = process.env): Acp
     if (!existsSync(cred) && !existsSync(join(env.USERPROFILE ?? homedir(), '.dsh', '.credentials.yaml'))) {
       return { state: 'not_signed_in', level: 'refused', reason: '本机 DeepSeek Harness 尚未登录。' };
     }
-    return { state: 'ready', level: 'execute', reason: '本机 DeepSeek Harness ACP 可用（每次调用创建独立 DSH 会话）。' };
+    return { state: 'needs_probe', level: 'read_only', reason: '本机 DeepSeek Harness 可查询模型目录，未验证隔离执行能力。本机不授权原生工具或项目写回。' };
   };
 
   const catalog: AcpHarnessRoute['catalog'] = async (provider: string, signal?: AbortSignal) => {
@@ -236,7 +228,7 @@ export function createDshHostAcpRoute(env: NodeJS.ProcessEnv = process.env): Acp
     const cwd = makeTempDir();
     try {
       return await withAcp(found, cwd, 60_000, signal, () => {}, async (handle) => {
-        const init = await handle.request('initialize', { protocolVersion: 1, clientInfo: { name: 'MESH', version: '1.0.0' }, clientCapabilities: {} });
+        const init = await handle.request('initialize', { protocolVersion: 1, clientInfo: { name: 'MESH', version: '1.0.0' }, clientCapabilities });
         if (init.protocolVersion !== 1) throw new StudioError('ACP_PROTOCOL', 'DeepSeek Harness ACP 协议版本不匹配。');
         const session = await handle.request('session/new', { cwd, mcpServers: [] });
         const options = dshModelOptions(session);
@@ -253,11 +245,10 @@ export function createDshHostAcpRoute(env: NodeJS.ProcessEnv = process.env): Acp
   const run = async (provider: string, input: AcpHarnessRun): Promise<RoutedHarnessResult> => {
     if (provider !== PROVIDER) throw new StudioError('MODEL_OFFLINE', '本机路由只服务于 DeepSeek Harness。');
     if (input.signal?.aborted) throw new StudioError('RUN_STOPPED', '已停止当前运行。');
+    if (input.writeBack) throw new StudioError('HARNESS_DENIED', '本机 DeepSeek Harness 不支持项目写回，请使用通过验证的 MESH-Probe 隔离路由。', { stage: 'needs_probe' });
     const found = install();
     if (!found) throw new StudioError('HARNESS_DENIED', '本机没有找到 DeepSeek Harness 安装。', { stage: 'not_installed' });
-    const useWorkDir = input.writeBack === true && input.workDir ? input.workDir : null;
-    const temp = useWorkDir ? null : makeTempDir();
-    const cwd = useWorkDir ?? temp as string;
+    const cwd = makeTempDir();
     let sessionId = '';
     let body = '';
     const onUpdate: UpdateSink = (params) => {
@@ -270,7 +261,7 @@ export function createDshHostAcpRoute(env: NodeJS.ProcessEnv = process.env): Acp
     };
     try {
       return await withAcp(found, cwd, input.timeoutMs, input.signal, onUpdate, async (handle) => {
-        const init = await handle.request('initialize', { protocolVersion: 1, clientInfo: { name: 'MESH', version: '1.0.0' }, clientCapabilities: {} });
+        const init = await handle.request('initialize', { protocolVersion: 1, clientInfo: { name: 'MESH', version: '1.0.0' }, clientCapabilities });
         if (init.protocolVersion !== 1) throw new StudioError('ACP_PROTOCOL', 'DeepSeek Harness ACP 协议版本不匹配。');
         const session = await handle.request('session/new', { cwd, mcpServers: [] });
         const sid = typeof session.sessionId === 'string' ? session.sessionId : '';
@@ -292,9 +283,8 @@ export function createDshHostAcpRoute(env: NodeJS.ProcessEnv = process.env): Acp
         if (body.length > 400_000) throw new StudioError('MODEL_RESPONSE', 'DeepSeek Harness 回复超过大小上限。');
         return { answer: body.trim(), input: null, output: null, cached: null };
       });
-    } finally { cleanupDir(temp); }
+    } finally { cleanupDir(cwd); }
   };
 
-  const nativeTools = (provider: string): boolean => provider === PROVIDER && install() !== null;
-  return { availability, catalog, run, nativeTools };
+  return { availability, catalog, run, nativeTools: () => false };
 }

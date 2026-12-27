@@ -79,6 +79,9 @@ export class Studio {
   readonly accounts: Accounts;
   // Agent evidence gate (src/agent-check.ts), set by the desktop service: it throws AGENT_UNVERIFIED when the program
   // that would run has no evidence for the level this call needs. Without it nothing is checked (unit tests).
+  // Only the desktop installs this gate. It requires both host read access and a live project grant.
+  prepareAcpProject: ((provider: string, signal?: AbortSignal) => Promise<void>) | null = null;
+  claudeProjectGate: ((signal?: AbortSignal) => Promise<void>) | null = null;
   agentGate: ((provider: string, need: 'execute' | 'read_only') => Promise<void>) | null = null;
 
   constructor(databasePath: string, customAdapters?: Partial<Record<Provider, ModelAdapter>>,
@@ -570,7 +573,17 @@ export class Studio {
       const provider = (connectedModel ?? this.model(this.member(projectId, memberId).modelId)).provider;
       const level = meta?.permissionLevel ?? 'read_only';
       const mode = resolveToolMode(provider, { level, custom: meta?.customPolicy ?? null }, meta?.toolMode);
-      await this.agentGate(provider, mode === 'native_full' && ['workspace', 'full_access'].includes(level) ? 'execute' : 'read_only');
+      const write = mode === 'native_full' && (level === 'workspace' || level === 'full_access');
+      if (write && provider === 'claude-code' && this.claudeProjectGate && meta?.allowHostWide !== true
+          && meta?.workDir && !meta.requireResume && !meta.resumeSessionId) {
+        await this.claudeProjectGate(meta.signal);
+        execution.requireIsolatedClaude = true;
+      } else {
+        await this.agentGate(provider, write ? 'execute' : 'read_only');
+        if (write && isHarnessProvider(provider) && meta?.workDir && meta.allowHostWide !== true) {
+          await this.prepareAcpProject?.(provider, meta.signal);
+        }
+      }
     }
     if (execution && meta?.signal) execution.signal = meta.signal;
     if (binding && execution && binding.effort !== 'default' && !account?.models.find(m => m.id === binding.modelId)?.variants?.[binding.effort]) {
@@ -580,6 +593,9 @@ export class Studio {
       const project = this.project(projectId);
       const member = this.member(projectId, memberId);
       const configured = connectedModel ?? this.model(member.modelId);
+      if (execution.requireIsolatedClaude && configured.provider !== 'claude-code') {
+        throw new StudioError('AGENT_UNVERIFIED', '执行模型在授权期间改变，已停止。');
+      }
       const model = meta?.maxAllowedOutput === undefined ? configured
         : { ...configured, maxOutput: Math.min(configured.maxOutput, meta.maxAllowedOutput) };
       const cap = meta?.costLimitUsd;
@@ -657,7 +673,7 @@ export class Studio {
           || (code === 'MODEL_CLI' && /temporar|timed? out|interrupted|broken pipe|no output|tool.*failed|工具.*失败/i.test(error instanceof Error ? error.message : '')));
         const canRetryExternal = external && (code === 'MODEL_BUSY' || cliTransient) && (!cloud || cloud.unlimited || cloud.remaining > 0);
         // A resumed session may already have stored the prompt when its receipt was lost.
-        if (!execution.requireResume && meta?.costLimitUsd == null && attempt === 1 && (external ? canRetryExternal : retryable) && onRetry?.() !== false) {
+        if (!execution.requireResume && !execution.requireIsolatedClaude && meta?.costLimitUsd == null && attempt === 1 && (external ? canRetryExternal : retryable) && onRetry?.() !== false) {
           let reserved = !external;
           if (external) {
             try {

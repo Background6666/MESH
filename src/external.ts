@@ -1330,7 +1330,7 @@ export async function externalStatus() {
       // Connected only when the isolated runtime is ready to execute; anything else says what is missing.
       const availability = await harnessAvailability(provider);
       const connected = connectionCache.get(provider);
-      return { id, ...client, status: availability.state === 'ready' ? (connected ? 'connected' : 'detected') : 'missing',
+      return { id, ...client, status: availability.state === 'ready' ? (connected ? 'connected' : 'detected') : availability.state === 'needs_probe' ? 'detected' : 'missing',
         harnessState: availability.state, connection: connected, message: availability.state === 'ready' ? undefined : availability.reason };
     }
     const status = client.kind === 'cli'
@@ -1773,12 +1773,12 @@ export function hostNativeUnscoped(provider: ExternalProvider) {
 // Linux build in the isolated distro on a copy of the project and lets MESH validate every change it writes back.
 // Without one, the run falls back to MESH platform tools as before.
 export function effectiveCliToolMode(provider: ExternalProvider, mode: ToolMode, projectOnly: boolean): ToolMode {
+  if (provider === 'grok-build') return 'platform';
   // ACP harnesses write back only for a project-scoped native run (inside MESH-Probe, validated by MESH); every other
   // call is read-only and its answer goes through MESH platform tools.
   // native_full needs the runtime's last live grant for this harness to have reached execute (same check as Codex/Claude).
   if (isHarnessProvider(provider)) {
-    const hostNative = acpHarnessRoute()?.nativeTools?.(provider) === true;
-    return mode === 'native_full' && projectOnly && (nativeHarnessRoute(provider) || hostNative) ? 'native_full' : 'platform';
+    return mode === 'native_full' && projectOnly && nativeHarnessRoute(provider) ? 'native_full' : 'platform';
   }
   if (mode === 'native_full' && projectOnly && hostNativeUnscoped(provider)) {
     return nativeHarnessRoute(provider) ? 'native_full' : 'platform';
@@ -1909,6 +1909,9 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
   // for project-scoped Codex runs on Windows so AI Studio's workspace engine handles safe scoped writes & tests.
   const projectOnly = execution?.projectOnly === true;
   const effectiveCliMode = effectiveCliToolMode(provider, mode, projectOnly);
+  if (execution?.requireIsolatedClaude && (provider !== 'claude-code' || effectiveCliMode !== 'native_full' || !projectOnly || !workDir)) {
+    throw new StudioError('HARNESS_DENIED', 'Claude 项目隔离路由已失效，未启动宿主机客户端。');
+  }
   if (effectiveCliMode === 'native_full' && projectOnly && hostNativeUnscoped(provider)) {
     // Only reachable through a registered MESH-Probe route; the host build's native tools are never started here.
     const route = nativeHarnessRoute(provider);
@@ -2283,6 +2286,43 @@ function formatToolCallsAsDirectives(rawCalls: unknown): { text: string; ids: st
   return { text: blocks.join('\n'), ids, calls };
 }
 
+// A fallback changes the transport, never the grant. Rewrite MESH's generated instructions only,
+// keeping the request envelope, project scope and per-member path locks intact.
+export function cliPlatformPrompt(system: string, user: string, execution: ModelExecution = {}) {
+  const research = execution.toolMode === 'hybrid_native_search' || system.includes('当前权限挡位为「爬墙（搜集资料');
+  const platformSystem = system
+    .replace(/^(?:已开启(?:完全权限|项目内)满血模式|可用官方原生公开搜索|3\. 如果平台将你运行在临时隔离目录|4\. 当处于完全权限（满血模式）)[^\n]*/gm, '')
+    .replaceAll('（当前为完全权限，可自由操作目录内全部原生工具与外部生态）', '')
+    .replace(/当前权限挡位为「完全权限（满血模式[^」]*」/g, '仅可请求本次授权的 MESH 平台操作')
+    .replaceAll(' + 官方原生联网搜索', '')
+    + '\n【MESH 平台模式】客户端工具已关闭。只按本次权限和范围请求平台操作，收到执行结果后再报告完成。';
+  const rewrite = (request: string) => {
+    let text = request
+      .replace(/^(?:【原生工程直通模式】|可在绑定的工作目录内使用允许的原生工具|【平台工具协议（原生不可用或回退时生效）】)[^\n]*/gm, '【平台工具回退模式】仅使用本次授权的 MESH 工具标签。')
+      .replaceAll(' 及官方原生公开搜索', '')
+      .replaceAll('STUDIO_WEB_SEARCH / 原生搜索', 'STUDIO_WEB_SEARCH');
+    if (research) {
+      // The general workspace catalog also lists writes, commands and browser control.
+      text = text.replace(/^【AI Studio 全机 Harness 工具协议（省 Token 优先）】\r?\n(?:[^\r\n]+\r?\n){1,32}规则：在「完全权限」[^\r\n]*/gm,
+        catalog => catalog.split(/\r?\n/).filter(line => /<<<STUDIO_(?:LIST|SEARCH|READ|GIT|EVIDENCE_READ|WEB_SEARCH|WEB_FETCH) /.test(line)).join('\n'))
+        .replace(/^Windows 命令提示：搜索代码请直接用 [^\n]*/gm, '');
+    }
+    if (!research && execution.toolMode === 'native_full' && !text.includes('<<<STUDIO_WRITE')) {
+      const hostWide = execution.projectOnly === false;
+      text += '\n\n' + workspaceProtocolFor(hostWide ? 'full_access' : 'workspace', { hostWide, defaultDir: execution.workDir });
+    }
+    return text
+      .replaceAll('【AI Studio 全机 Harness 工具协议（省 Token 优先）】', '【MESH 平台工具协议，按本次授权范围使用】')
+      .replace(/^规则：在「完全权限」下支持全电脑[^\n]*/gm, '')
+      .replace(/^当前权限挡位：【完全权限（满血模式[^\n]*/gm, '仅可请求本次授权的 MESH 平台操作。');
+  };
+  // completeExternal appends the output limit after the JSON envelope, including on resume.
+  const limit = user.match(/\n\[本次调用的输出配额\] [^\n]*$/)?.[0] ?? '';
+  const body = limit ? user.slice(0, -limit.length) : user;
+  const request = mergeFallbackIntoUserEnvelope(body, execution.resumeFallbackPrompt, rewrite);
+  return { system: platformSystem, user: execution.resumeFallbackPrompt?.endsWith(limit) ? request : request + limit };
+}
+
 export async function completeExternal(model: Model, system: string, user: string, effort?: string | null, execution?: ModelExecution): Promise<ModelResponse> {
   const {provider, timeoutMs, maxOutput} = model;
   if (!isExternalProvider(provider)) throw new StudioError('INVALID_PROVIDER','未知的外部工具。');
@@ -2296,34 +2336,28 @@ export async function completeExternal(model: Model, system: string, user: strin
   if (provider === 'grok-build') {
     const executable = await findCli(provider);
     if (!executable) throw new StudioError('MODEL_OFFLINE', '未找到 Grok Build CLI。');
-    return askGrok(executable, model, system, user, execution?.signal, execution?.trustedProtocol);
+    // Grok's trusted channel must never take content from the user envelope.
+    const platform = cliPlatformPrompt(system, execution?.trustedProtocol ?? '');
+    return askGrok(executable, model, platform.system, user, execution?.signal, platform.user);
   }
   if (provider === 'codex' || provider === 'claude-code' || provider === 'antigravity') {
     const mode = execution?.toolMode ?? 'platform';
+    if (provider === 'antigravity' && mode === 'platform') {
+      ({ system, user } = cliPlatformPrompt(system, user, execution));
+      execution = { ...execution, resumeFallbackPrompt: undefined };
+    }
     try {
       const result = await askCli(provider, model, system, user, effort, execution);
       return { ...result, toolMode: result.toolMode ?? effectiveCliToolMode(provider, mode, execution?.projectOnly === true) };
     } catch (error) {
-      if (mode === 'platform' || !(error instanceof StudioError) || error.code !== 'MODEL_CLI'
+      if (execution?.requireIsolatedClaude || mode === 'platform' || !(error instanceof StudioError) || error.code !== 'MODEL_CLI'
           || !/unknown (?:argument|option|tool)|unexpected argument|unrecognized (?:option|tool)|unsupported (?:tool|sandbox)/i.test(error.meta?.detail || '')) throw error;
-      const platformSystem = system.replace(/\n已开启完全权限满血模式[^\n]*/g, '');
-      const fallbackLevel = execution?.projectOnly === false ? 'full_access' : 'workspace';
-      const fallbackProtocol = workspaceProtocolFor(fallbackLevel, {
-        hostWide: execution?.projectOnly === false,
-        defaultDir: execution?.workDir ?? null,
-      });
-      const rewriteRequestForPlatform = (reqText: string) => {
-        const replaced = reqText.replace(
-          /【原生工程直通模式】[^\n]*/g,
-          `【平台工具回退模式】原生工具参数不兼容，已自动切回 MESH 平台工作区工具：\n${fallbackProtocol}`,
-        );
-        return replaced.includes('<<<STUDIO_WRITE') ? replaced : `${replaced}\n\n${fallbackProtocol}`;
-      };
-      const fullFallbackUser = mergeFallbackIntoUserEnvelope(user, execution?.resumeFallbackPrompt, rewriteRequestForPlatform);
+      const fallback = cliPlatformPrompt(system, user, execution);
       return {
-        ...await askCli(provider, model, platformSystem, fullFallbackUser, effort, {
+        ...await askCli(provider, model, fallback.system, fallback.user, effort, {
           ...execution,
           toolMode: 'platform',
+          allowNativeSubagents: false,
           persistSession: false,
           resumeSessionId: null,
           resumeFallbackPrompt: undefined,

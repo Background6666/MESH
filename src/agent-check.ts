@@ -205,10 +205,11 @@ export function agentProfile(provider: string): AgentProfile {
 }
 
 const hashes = new Map<string, string>();
-const versions = new Map<string, string | null>();
+const versions = new Map<string, string>();
 async function fileKey(path: string) {
-  const info = await stat(path);
-  return path + '|' + info.size + '|' + info.mtimeMs;
+  // Installers can replace a binary while preserving its size and modification time.
+  const info = await stat(path, { bigint: true });
+  return [path, info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join('|');
 }
 export const defaultAgentCheckDeps: AgentCheckDeps = {
   async locate(profile) {
@@ -226,7 +227,7 @@ export const defaultAgentCheckDeps: AgentCheckDeps = {
         const line = String(stdout || '').split(/\r?\n/).map(part => part.trim()).find(Boolean) ?? '';
         done(error || !line ? null : line.replace(/[^\p{L}\p{N} ._()+:/-]/gu, '').slice(0, 80));
       }));
-    versions.set(key, value);
+    if (value) versions.set(key, value);
     return value;
   },
   async hash(executable) {
@@ -390,6 +391,7 @@ type Row = { id: string; provider: string; cache_key: string; state: string; inv
 export class AgentChecks {
   private readonly db: DatabaseSync;
   private readonly deps: AgentCheckDeps;
+  private readonly refreshing = new Map<string, Promise<AgentCheck>>();
   constructor(db: DatabaseSync, deps: Partial<AgentCheckDeps> = {}) {
     this.db = db;
     this.deps = { ...defaultAgentCheckDeps, ...deps };
@@ -510,21 +512,22 @@ export class AgentChecks {
     if (!driver) {
       // No probe can run here. A probe result for this exact build and tool set, taken in any verified sandbox,
       // binds over a code authorization and cannot be replaced by re-checking without a sandbox.
-      const rows = (this.db.prepare(`SELECT * FROM studio_agent_checks WHERE provider=? AND state='done'
-        ORDER BY created_at DESC, rowid DESC LIMIT 50`).all(inventory.provider) as Row[])
+      // Static refreshes must never push a binding failure out of the evidence window.
+      const probedRows = (this.db.prepare(`SELECT * FROM studio_agent_checks WHERE provider=? AND state='done'
+        AND results IS NOT NULL AND json_extract(inventory, '$.hash') IS ?
+        ORDER BY created_at DESC, rowid DESC`).all(inventory.provider, inventory.hash) as Row[])
         .filter(row => this.sameTool(JSON.parse(row.inventory) as AgentInventory, inventory));
       // The newest probe of this build that did not reach execute binds every model; otherwise a pass applies only
       // to the model it was taken with.
-      const probedRows = rows.filter(row => row.results !== null);
       const newest = probedRows[0];
       const probed = newest && this.view(newest, true).level !== 'execute' ? newest
         : probedRows.find(row => ((JSON.parse(row.inventory) as AgentInventory).model ?? null) === inventory.model);
       if (probed) return this.view(probed, true);
-      const found = rows.find(row => row.cache_key === key);
-      if (!options.force && found) return this.view(found, true, probing);
-    } else if (!options.force) {
+    }
+    if (!options.force) {
+      // The exact key includes inventory problems, so an unchanged missing tool needs just one row.
       const found = this.latest(inventory.provider, key);
-      if (found) return this.view(found, true);
+      if (found) return this.view(found, true, probing);
     }
     const id = randomUUID();
     const started = this.now();
@@ -567,6 +570,25 @@ export class AgentChecks {
       results.push(judgeProbe(fixture, seen));
     }
     return results;
+  }
+
+  // Refresh only host builds. Harnesses have no host inventory and require a separate live grant.
+  // Return the matching result directly: after a rollback it may predate the latest stored row.
+  async refreshFree(providers: string[]): Promise<AgentCheck[]> {
+    const previous = new Map(this.list(providers).map(check => [check.provider, check]));
+    const checks = await Promise.all([...new Set(providers)].map(provider => {
+      const prior = previous.get(provider);
+      const { kind } = agentProfile(provider);
+      if ((kind !== 'cli' && kind !== 'external') || (prior && prior.state !== 'done')) return prior;
+      let pending = this.refreshing.get(provider);
+      if (!pending) {
+        pending = this.check(provider, { model: prior?.inventory.model, probe: false, spendQuota: false })
+          .finally(() => this.refreshing.delete(provider));
+        this.refreshing.set(provider, pending);
+      }
+      return pending;
+    }));
+    return checks.filter((check): check is AgentCheck => check !== undefined);
   }
 
   // Latest result per provider, without running anything.
@@ -636,7 +658,7 @@ export function localAgentGate(checks: Pick<AgentChecks, 'require'>, ttlMs = 30_
     if (profile.kind === 'api' || profile.kind === 'mock') return;
     const key = profile.provider + ':' + need;
     let hit = recent.get(key);
-    if (!hit || now() - hit.at > ttlMs) {
+    if (!hit || ttlMs <= 0 || now() - hit.at > ttlMs) {
       let refusal: string | null = null;
       try {
         await checks.require([profile.provider], need);

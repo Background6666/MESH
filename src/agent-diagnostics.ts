@@ -28,7 +28,7 @@ const messages = {
   host_missing: ['本机未找到 Claude Code。', '请确认本机已安装 Claude Code 且 MESH 可以找到它。'],
   version_unknown: ['无法确认本机和 WSL 中的 Claude Code 版本。', '请检查两端能否读取版本号。'],
   version_mismatch: ['本机和 WSL 中的 Claude Code 版本不同，隔离实测结果无法用于本机。', '请先将两端版本对齐，再重新检测。'],
-  ready_to_probe: ['预检通过，可申请边界实测。本次检查不验证登录有效性，也不授予执行权限。', '如需实测，请确认 7 项探测将消耗订阅额度。跨平台实测通过后最多授予只读权限。'],
+  ready_to_probe: ['预检通过，可申请边界实测。本次检查不验证登录有效性，也不授予执行权限。', '如需实测，请确认 7 项探测将消耗订阅额度。跨平台实测通过后，Windows 客户端最多授予只读权限。项目副本的原生工具另行核验隔离环境和订阅账号。'],
 } as const;
 
 function diagnostic(state: keyof typeof messages) {

@@ -81,6 +81,11 @@ const HARNESS_PROFILES: Record<string, {
     cliExe: 'agy',
     uniqueFeatures: ['官方多模型窗口实时额度', '多档位思考预算切换', '临时会话自动清理'],
   },
+  'grok-build': {
+    billingMode: 'subscription',
+    promptCacheSupport: false,
+    uniqueFeatures: ['Grok Build 订阅登录', '文本模式，客户端工具关闭'],
+  },
   'claude-code': {
     billingMode: 'subscription',
     promptCacheSupport: true,
@@ -151,6 +156,22 @@ function buildDomains(billingMode: 'subscription' | 'api' | 'local', hasCache: b
   };
 }
 
+export function harnessCapabilities(id: string, kind: HarnessEntry['kind']) {
+  const { billingMode, promptCacheSupport, uniqueFeatures } = HARNESS_PROFILES[id]
+    ?? { billingMode: 'api' as const, promptCacheSupport: false, uniqueFeatures: [] };
+  const domains = buildDomains(billingMode, promptCacheSupport);
+  if (id === 'grok-build') {
+    domains.models_session = { level: 'platform', summary: 'MESH 管理对话上下文，通过 Grok Build CLI 收发文本' };
+    domains.workspace_tools = { level: 'platform', summary: '仅可请求 MESH 代为执行本次获准的操作，客户端工具关闭' };
+  } else if (id === 'antigravity') {
+    domains.workspace_tools = { level: 'platform', summary: '按本次权限和实际运行模式使用工具，回退后仅可请求获准的 MESH 平台操作' };
+  } else if (kind === 'harness') {
+    // Claimed only as far as the code goes: native tools act on an isolated copy and need same-build probe evidence.
+    domains.workspace_tools = { level: 'partial', summary: '仅在 MESH-Probe 隔离副本内使用原生工具；写回须同版本边界实测证据并经 MESH 校验，无宿主终端、无全机访问' };
+  }
+  return { billingMode, promptCacheSupport, uniqueFeatures, domains };
+}
+
 export async function harnessMatrix(): Promise<{ domains: HarnessDomainInfo[]; harnesses: HarnessEntry[] }> {
   const clients = await externalStatus();
   const [codexVer, agyVer, claudeVer] = await Promise.all([
@@ -165,12 +186,6 @@ export async function harnessMatrix(): Promise<{ domains: HarnessDomainInfo[]; h
   };
 
   const harnesses: HarnessEntry[] = clients.map(c => {
-    const prof = HARNESS_PROFILES[c.id] ?? { billingMode: 'api' as const, promptCacheSupport: false, uniqueFeatures: [] };
-    const domains = buildDomains(prof.billingMode, prof.promptCacheSupport);
-    if (c.kind === 'harness') {
-      // Claimed only as far as the code goes: native tools act on an isolated copy and need same-build probe evidence.
-      domains.workspace_tools = { level: 'partial', summary: '仅在 MESH-Probe 隔离副本内使用原生工具；写回须同版本边界实测证据并经 MESH 校验，无宿主终端、无全机访问' };
-    }
     return {
       id: c.id,
       name: c.name,
@@ -179,10 +194,7 @@ export async function harnessMatrix(): Promise<{ domains: HarnessDomainInfo[]; h
       // An ACP harness is shown connected only when the MESH-Probe preflight and evidence allow execution.
       status: c.status,
       version: versions[c.id] ?? null,
-      billingMode: prof.billingMode,
-      promptCacheSupport: prof.promptCacheSupport,
-      uniqueFeatures: prof.uniqueFeatures,
-      domains,
+      ...harnessCapabilities(c.id, c.kind),
     };
   });
 

@@ -6232,7 +6232,10 @@ async function ensureAgentChecks(providers) {
   let changed = false;
   if (!ui.agentChecksLoaded) {
     ui.agentChecksLoaded = true;
-    try { for (const check of await adapter.listAgentChecks()) ui.agentChecks.set(check.provider, check); changed = true; }
+    const before = new Map(ui.agentChecks);
+    try { for (const check of await adapter.listAgentChecks()) {
+      if (!agentChecksInFlight.has(check.provider) && before.get(check.provider) === ui.agentChecks.get(check.provider)) ui.agentChecks.set(check.provider, check);
+    } changed = true; }
     catch { ui.agentChecksLoaded = false; return; }
   }
   // Adapter contracts (built in and registered by MESH_AGENT_ADAPTERS). Loaded once; a failure only hides the list.
@@ -6326,10 +6329,13 @@ function agentCheckHtml(provider) {
     : t('agentCheck.isolationOff');
   return `<div class="agent-check" data-agent-level="${esc(check.level)}" style="${box}${tone}" role="status">
     <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap">
-      <strong>${esc(t('agentCheck.title'))} · ${esc(t('agentCheck.summary', { name: check.name, version: check.inventory?.version || t('agentCheck.unknownVersion'),
+      <strong>${esc(t('agentCheck.title'))}${check.projectNative ? ' · ' + esc(t('agentCheck.host')) : ''} · ${esc(t('agentCheck.summary', { name: check.name, version: check.inventory?.version || t('agentCheck.unknownVersion'),
         level: t('agentCheck.level.' + check.level), basis: t('agentCheck.basis.' + check.basis), time: new Date(check.checkedAt).toLocaleString() }))}</strong>
       ${recheck}
     </div>
+    ${check.projectNative ? `<div data-project-native="${check.projectNative.ready ? 'ready' : 'off'}" style="margin:5px 0">
+      <strong>${esc(t(check.projectNative.ready ? 'agentCheck.projectReady' : 'agentCheck.projectOff'))}</strong>
+      ${check.projectNative.ready ? esc(t('agentCheck.projectScope')) : esc(check.projectNative.reason)}</div>` : ''}
     <div>${esc(isolation)}</div>
     ${check.inventory?.versionNote ? `<div data-agent-version-note="1">${esc(check.inventory.versionNote)}</div>` : ''}
     ${check.adapter ? `<div data-agent-adapter="${esc(check.adapter.launch)}">${esc(check.adapter.known
@@ -6342,13 +6348,15 @@ function agentCheckHtml(provider) {
       chat: t(check.uses.chat ? 'agentCheck.allowed' : 'agentCheck.denied'), boss: t(check.uses.boss ? 'agentCheck.allowed' : 'agentCheck.denied'),
       execute: t(check.uses.execute ? 'agentCheck.allowed' : 'agentCheck.denied') }))}</div>` : ''}
     ${(check.reasons || []).map(reason => `<div>${esc(reason)}</div>`).join('')}
-    ${check.probeNotice && check.kind === 'cli' && check.isolation?.available !== false ? `<div data-agent-probe-notice="1">${esc(check.probeNotice)}
+    ${check.probeNotice && check.kind === 'cli' ? `<div data-agent-probe-notice="1">${esc(check.probeNotice)}
       <button type="button" class="btn xs" data-agent-probe="${esc(provider)}">${esc(t('agentCheck.probeStart'))}</button></div>` : ''}
     ${group('passed')}${group('failed')}${group('unverified')}
   </div>`;
 }
 
 function openConnectModal(defaultTab = '', picker = undefined) {
+  // Refresh on reopening, never on redraws inside the modal.
+  if (!connectModalOpen()) { ui.agentChecksLoaded = false; ui.agentAdapters = null; }
   if (picker !== undefined) ui.accountPicker = picker;
   const st = adapter.getState();
   if (defaultTab) {

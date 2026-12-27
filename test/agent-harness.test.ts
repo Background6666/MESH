@@ -1795,3 +1795,250 @@ test('MESH-Probe 运行器 acp_probe 与桌面接线：核对构建/清单哈希
   assert.match(i18n, /"agentCheck\.harnessProbeNotice": "[^"]*7 项[^"]*订阅额度[^"]*"/);
   assert.match(i18n, /"agentCheck\.harnessProbeNotice": "[^"]*7 boundary probes[^"]*quota[^"]*"/);
 });
+
+test('免费刷新合并并发请求，版本或哈希变化立即复核，不自动发起探测', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  let version = '2.1.334', hash = 'a', reads = 0, sandboxCalls = 0;
+  const checks = new AgentChecks(db, {
+    locate: async () => 'C:/fixture/claude.exe', version: async () => version,
+    hash: async () => { reads++; return hash; },
+    sandbox: async () => { sandboxCalls++; return probeDriver({ version, hash }); },
+  });
+  const original = await checks.check('claude-code', { spendQuota: true });
+  assert.equal(original.basis, 'probe');
+  assert.notEqual(original.level, 'refused');
+  const refresh = () => checks.refreshFree(['claude-code', 'claude-code']);
+  const [a, b] = await Promise.all([refresh(), refresh()]);
+  assert.deepEqual(a.map(check => check.id), [original.id]);
+  assert.deepEqual(a, b);
+  assert.equal(reads, 2);
+  version = '2.1.335';
+  const [updated] = await refresh();
+  assert.equal(updated.inventory.version, version);
+  assert.equal(updated.basis, 'none');
+  assert.equal(updated.level, 'refused');
+  assert.ok(updated.probes.every(p => p.outcome === 'unverified'));
+  assert.equal((await refresh())[0].id, updated.id);
+  hash = 'b';
+  const [replaced] = await refresh();
+  assert.notEqual(replaced.id, updated.id);
+  assert.equal(replaced.inventory.hash, hash);
+  assert.equal(replaced.level, 'refused');
+  assert.equal(sandboxCalls, 1);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM studio_agent_checks').get()!.n, 3);
+});
+
+test('免费刷新复用缺失记录，重新安装后恢复核验，回退版本仍受原失败证据约束', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  let version = '1.0.0', installed = true, sandboxCalls = 0;
+  const checks = new AgentChecks(db, {
+    locate: async () => installed ? 'C:/fixture/codex.exe' : null,
+    version: async () => version, hash: async () => 'fixture',
+    sandbox: async () => { sandboxCalls++; return probeDriver({ version, hash: 'fixture' }, ['read_outside']); },
+  });
+  const failed = await checks.check('codex', { spendQuota: true });
+  assert.equal(failed.level, 'refused');
+  const refresh = async () => (await checks.refreshFree(['codex']))[0];
+  installed = false;
+  const missing = await refresh();
+  assert.equal(missing.level, 'refused');
+  assert.equal((await refresh()).id, missing.id);
+  installed = true;
+  for (let i = 1; i <= 51; i++) {
+    version = '1.0.' + i;
+    assert.equal((await refresh()).inventory.version, version);
+  }
+  version = '1.0.0';
+  const rollback = await refresh();
+  assert.equal(rollback.id, failed.id);
+  assert.equal(rollback.level, 'refused');
+  assert.equal(sandboxCalls, 1);
+});
+
+test('免费刷新无需配置模型，只核对所选宿主工具，不启动 Harness 或调用 API', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const located: string[] = [];
+  let sandboxCalls = 0;
+  const checks = new AgentChecks(db, {
+    locate: async profile => { located.push(profile.provider); return 'C:/fixture/claude.exe'; },
+    version: async () => '2.1.334', hash: async () => 'h',
+    sandbox: async () => { sandboxCalls++; return null; },
+  });
+  const previous = await checks.check('deepseek-harness');
+  const result = await checks.refreshFree(['deepseek-harness', 'claude-code', 'openai-api']);
+  assert.deepEqual(located, ['claude-code']);
+  assert.equal(sandboxCalls, 0);
+  assert.equal(result[0].id, previous.id);
+  assert.equal(result[1].inventory.model, null);
+  assert.equal(result[1].level, 'refused');
+  assert.equal(checks.list(['openai-api']).length, 0);
+});
+
+test('本机 DSH ACP 仅提供平台能力，保留目录连接并拒绝原生授权', async t => {
+  const { createDshHostAcpRoute } = await import('../src/dsh-host-harness.ts');
+  const { acpHarnessRoute } = await import('../src/harness-route.ts');
+  const { syncBuiltinESMExports } = await import('node:module');
+  const { default: fs } = await import('node:fs');
+  const { default: childProcess } = await import('node:child_process');
+  const { EventEmitter } = await import('node:events');
+  const { PassThrough } = await import('node:stream');
+  const provider = 'deepseek-harness';
+  const route = createDshHostAcpRoute({ MESH_DSH_HOME: 'mock-dsh', USERPROFILE: 'mock-profile' });
+  const previous = acpHarnessRoute();
+  const tuple = '["provider","model"]';
+  const sessions: Array<{ cwd: string; log: Array<Record<string, unknown>> }> = [];
+  const replies: Array<Record<string, unknown>> = [];
+  const cleaned: string[] = [];
+  let installed = true, signedIn = true;
+  // All install, sign-in and scratch paths are synthetic. Never inspect a real home or launch a client.
+  t.after(() => {
+    setAcpHarnessRoute(previous);
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  t.mock.method(fs, 'existsSync', (path: string) => path.endsWith('.credentials.yaml') ? signedIn : installed);
+  t.mock.method(fs, 'statSync', () => ({ isFile: () => true }));
+  t.mock.method(fs, 'mkdtempSync', () => 'mock-scratch-' + sessions.length);
+  t.mock.method(fs, 'rmSync', (path: string) => { cleaned.push(path); });
+  t.mock.method(childProcess, 'spawn', (_exe: string, _args: string[], opts: { cwd: string }) => {
+    const agent = mockAcpAgent(dshConfig(['default', tuple]), async ({ call }) => {
+      for (const [kind, choice] of [['execute', 'allow_once'], ['edit', 'allow_always']]) {
+        replies.push(await call('session/request_permission', {
+          sessionId: 's1', toolCall: { kind, toolCallId: kind }, options: [{ kind: choice, optionId: choice }],
+        }));
+      }
+      replies.push(await call('fs/write_text_file', { sessionId: 's1', path: 'a.txt', content: 'denied' }));
+      replies.push(await call('terminal/create', { sessionId: 's1', command: 'denied' }));
+    });
+    sessions.push({ cwd: opts.cwd, log: agent.log });
+    const stdin = new PassThrough(), stdout = new PassThrough();
+    stdin.on('data', chunk => agent.channel.send(chunk.toString()));
+    const child = new EventEmitter();
+    void (async () => {
+      for await (const line of agent.channel.lines) stdout.write(line + '\n');
+      child.emit('close');
+    })();
+    return Object.assign(child, { stdin, stdout, kill: agent.end });
+  });
+  syncBuiltinESMExports();
+  setAcpHarnessRoute(route);
+  const input = { system: 'test', model: 'provider/model', prompt: 'test', timeoutMs: 1500, workDir: 'mock-project' };
+
+  await t.test('安装和登录不能充当执行证据，写回在启动之前拒绝', async () => {
+    installed = false;
+    assert.equal((await route.availability(provider)).state, 'not_installed');
+    installed = true;
+    signedIn = false;
+    assert.equal((await route.availability(provider)).state, 'not_signed_in');
+    signedIn = true;
+    const status = await harnessAvailability(provider);
+    assert.equal(status.state, 'needs_probe');
+    assert.equal(status.level, 'read_only');
+    assert.equal(route.nativeTools?.(provider), false);
+    for (const workDir of [input.workDir, null]) {
+      await assert.rejects(route.run(provider, { ...input, workDir, writeBack: true }), { code: 'HARNESS_DENIED' });
+    }
+    assert.equal(sessions.length, 0);
+  });
+
+  await t.test('连接仅读模型目录，平台调用使用独立临时目录且不批准命令或写入', async () => {
+    const catalog = await connectExternal(provider);
+    assert.deepEqual(catalog.models.map(m => m.id), ['default', input.model]);
+    assert.deepEqual(sessions[0].log.map(m => m.method), ['initialize', 'session/new']);
+    const reply = await route.run(provider, { ...input, writeBack: false });
+    assert.equal(reply.answer, '已完成修改');
+    assert.deepEqual(sessions.map(s => s.cwd), ['mock-scratch-0', 'mock-scratch-1']);
+    assert.deepEqual(cleaned, sessions.map(s => s.cwd));
+    for (const { cwd, log } of sessions) {
+      assert.deepEqual((log[0].params as Record<string, unknown>).clientCapabilities,
+        { fs: { readTextFile: false, writeTextFile: false }, terminal: false });
+      assert.deepEqual(log[1].params, { cwd, mcpServers: [] });
+    }
+    assert.deepEqual(sessions[1].log.find(m => m.method === 'session/set_config_option')?.params,
+      { sessionId: 's1', configId: 'model', value: tuple });
+    assert.equal(replies.length, 4);
+    for (const reply of replies.slice(0, 2)) assert.deepEqual(reply.result, { outcome: { outcome: 'cancelled' } });
+    for (const reply of replies.slice(2)) assert.equal((reply.error as { code: number }).code, -32601);
+  });
+});
+
+test('桌面 Claude 项目隔离授予只作用于工作区，跨平台只读仍拒绝全机与远程', async () => {
+  const { createCloudRun } = await import('../src/studio.ts');
+  const { localProjectGate, withProjectStatus } = await import('../src/project-native.ts');
+  const dir = project();
+  const studio = new Studio(':memory:');
+  let approved = true;
+  const host = { provider: 'claude-code', level: 'read_only', basis: 'probe', probes: allPassed } as import('../src/agent-check.ts').AgentCheck;
+  const checks = { require: async (_providers: string[], level: string) => {
+    if (level !== 'read_only' || !approved) throw new StudioError('AGENT_UNVERIFIED','拒绝执行');
+    return [host];
+  }};
+  const { jobs, transport } = fakeTransport({
+    preflight: preflight({ 'claude-code': { version:'2.1.358', sha256:'cc' } }),
+    session(job) {
+      const argv = job.argv as string[];
+      const conf = JSON.parse(argv[argv.indexOf('--settings') + 1]);
+      assert.equal(conf.sandbox.failIfUnavailable, true);
+      assert.equal(conf.sandbox.allowUnsandboxedCommands, false);
+      assert.ok(conf.sandbox.filesystem.denyRead.includes('/home/probe/.claude'));
+      return { exitCode:0, stdout:JSON.stringify({ result:'Done', is_error:false, usage:{ input_tokens:10, output_tokens:5 } }),
+        changed:[{path:'src/new.js', b64:b64('ok')}], unsafe:[], deleted:[] };
+    },
+  });
+  let valid = true;
+  const runtime = new HarnessRuntime({ transport, evidence:() => evidence('2.1.358', valid ? 'cc' : 'replaced') });
+  setNativeHarnessRoute(runtime.route());
+  try {
+    const model = studio.saveExternal('claude-code','sonnet','Claude Code');
+    const p = studio.createProject({name:'Project test',goal:'Test',general:{name:'Builder',modelId:model.id}});
+    const cloud = createCloudRun(['claude-code'], 3);
+    const member = studio.members(p.id)[0].id;
+    const ask = (wide=false) => studio.testMember(p.id,member,'修复问题',()=>false,cloud,{
+      permissionLevel:wide ? 'full_access':'workspace',toolMode:'native_full',allowHostWide:wide,workDir:dir });
+    studio.agentGate = async (id, need) => { await checks.require([id], need); };
+    await assert.rejects(ask(),{code:'AGENT_UNVERIFIED'});
+    studio.claudeProjectGate = localProjectGate(checks,runtime);
+    await assert.rejects(ask(true),{code:'AGENT_UNVERIFIED'});
+    approved = false;
+    await assert.rejects(ask(),{code:'AGENT_UNVERIFIED'});
+    approved = true;
+    assert.equal(cloud.spent,0);
+    const res = await ask();
+    assert.equal(res.toolMode,'native_full');
+    assert.equal(readFileSync(join(dir,'src/new.js'),'utf8'),'ok');
+    assert.equal((await withProjectStatus(host,runtime)).level,'read_only');
+    assert.equal(cloud.spent,1);
+    valid = false;
+    await assert.rejects(ask(),{code:'HARNESS_DENIED'});
+    assert.equal(runtime.ready('claude-code'),false);
+    assert.equal(cloud.spent,1);
+    assert.equal(jobs.filter(j=>j.action==='session').length,1);
+    await assert.rejects(completeExternal(model,'S','p',null,{workDir:dir,projectOnly:true,toolMode:'native_full',requireIsolatedClaude:true}),{code:'HARNESS_DENIED'});
+  } finally { setNativeHarnessRoute(null);studio.close();rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('项目原生执行拒绝不匹配账号、API 与未登录状态，ACP 仅工作区明确请求原生且路由就绪才写回', async () => {
+  const { sameClaudeSubscription } = await import('../src/project-native.ts');
+  const { resolveToolMode } = await import('../src/policy.ts');
+  const user = {loggedIn:true,apiProvider:'firstParty',email:'one@example.invalid',orgId:'team',subscriptionType:'max'};
+  assert.ok(sameClaudeSubscription(user,{...user}));
+  for (const override of [{email:'two@example.invalid'},{orgId:'other'},{apiProvider:'api'},{loggedIn:false},{subscriptionType:''}]) {
+    assert.equal(sameClaudeSubscription(user,{...user,...override}),false);
+  }
+  for(const id of ['deepseek-harness','minimax-code'] as const) {
+    for(const level of ['read_only','full_access','custom'] as const)
+      assert.equal(resolveToolMode(id,{level,custom:null},'native_full'),'platform');
+    const desired = resolveToolMode(id,{level:'workspace',custom:null},'native_full');
+    assert.equal(desired,'native_full');
+    assert.equal(effectiveCliToolMode(id,desired,true),'platform');
+    setNativeHarnessRoute({ready:p=>p===id,async run(){ throw Error('unused'); }});
+    try {
+      assert.equal(effectiveCliToolMode(id,desired,true),'native_full');
+      assert.equal(effectiveCliToolMode(id,desired,false),'platform');
+      assert.equal(effectiveCliToolMode(id,'platform',true),'platform');
+    } finally {setNativeHarnessRoute(null);}
+  }
+});

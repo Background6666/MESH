@@ -13560,3 +13560,64 @@ test("Simplified Chinese director prompt is updated", () => {
   const i18n = readFileSync(new URL("../web/i18n.js", import.meta.url), "utf8");
   assert.match(i18n, /"director\.prompt": "输入问题或待拆解的任务"/);
 });
+
+test('Grok Build 订阅能力与实际启动一致，任何请求均只使用平台工具', async () => {
+  const { effectiveCliToolMode } = await import('../src/external.ts');
+  const { harnessCapabilities } = await import('../src/harness.ts');
+  const grok = harnessCapabilities('grok-build', 'cli');
+  assert.equal(grok.billingMode, 'subscription');
+  assert.equal(grok.domains.workspace_tools.level, 'platform');
+  assert.doesNotMatch(grok.domains.workspace_tools.summary, /全机|任意目录/);
+  for (const projectOnly of [true, false]) {
+    for (const mode of ['native_full', 'hybrid_native_search', 'platform'] as const) {
+      assert.equal(effectiveCliToolMode('grok-build', mode, projectOnly), 'platform');
+      const tools = nativeCliTools('grok-build', mode, { projectOnly, allowNativeSubagents: true });
+      assert.deepEqual(tools.agentTools, []);
+      assert.equal(tools.subagents, false);
+      assert.equal(effectiveCliToolMode('antigravity', mode, projectOnly), mode);
+    }
+  }
+});
+
+test('AGY 研究回退去除原生搜索声明，保留公开检索且不授予写入或命令', async () => {
+  const { cliPlatformPrompt } = await import('../src/external.ts');
+  const { workspaceProtocolFor } = await import('../src/workspace.ts');
+  const system = '当前权限挡位为「爬墙（搜集资料：只读本地文件 + 官方原生联网搜索，禁止写入磁盘或执行命令）」。\n'
+    + '3. 如果平台将你运行在临时隔离目录，<<<STUDIO_CMD>>>\n4. 当处于完全权限（满血模式）时可使用原生工具。\n可用官方原生公开搜索。';
+  const request = '查资料\n' + workspaceProtocolFor('research', { defaultDir: 'C:/fixture' })
+    + '\n当前联网范围仅包括 STUDIO_WEB_SEARCH、STUDIO_WEB_FETCH 及官方原生公开搜索，限读取公开网站。';
+  for (const toolMode of ['hybrid_native_search', 'platform'] as const) {
+    const result = cliPlatformPrompt(system, request, { toolMode, projectOnly: false });
+    assert.match(result.user, /查资料/);
+    assert.match(result.user, /<<<STUDIO_READ/);
+    assert.match(result.user, /限定在项目目录：C:\/fixture/);
+    assert.match(result.user, /<<<STUDIO_WEB_SEARCH/);
+    assert.match(result.user, /<<<STUDIO_WEB_FETCH/);
+    assert.doesNotMatch(result.system + result.user, /原生|完全权限|STUDIO_(WRITE|EDIT|CMD|BROWSER|DELETE)/);
+  }
+});
+
+test('AGY 项目内和完全权限回退只声明平台工具，保留恢复请求、目录及写入范围锁', async () => {
+  const { cliPlatformPrompt } = await import('../src/external.ts');
+  const { workspaceProtocolFor } = await import('../src/workspace.ts');
+  for (const projectOnly of [true, false]) {
+    const system = '默认目录：C:/fixture（当前为完全权限，可自由操作目录内全部原生工具与外部生态）；当前权限挡位为「完全权限（满血模式 + 平台硬兜底：已放行原生工具、MCP/Skills）」。\n'
+      + (projectOnly ? '已开启项目内满血模式：已授权使用原生子代理。' : '已开启完全权限满血模式：可使用原生工具。');
+    const protocol = projectOnly
+      ? '可在绑定的工作目录内使用允许的原生工具改代码并执行测试。\n' + workspaceProtocolFor('workspace', { defaultDir: 'C:/fixture' })
+      : '【原生工程直通模式】请直接使用原生工具，严禁输出协议标签。';
+    const limit = '\n[本次调用的输出配额] 请将可见回答限制在 512 Token 内。';
+    const result = cliPlatformPrompt(system, JSON.stringify({ request: '增量消息', memberName: 'AGY' }) + limit, {
+      toolMode: 'native_full', projectOnly, workDir: 'C:/fixture', allowNativeSubagents: true,
+      resumeFallbackPrompt: '修复缺陷\n' + protocol + '\n【平台写入范围锁】仅 src/a.ts' + limit,
+    });
+    const envelope = JSON.parse(result.user);
+    assert.equal(envelope.memberName, 'AGY');
+    assert.equal(envelope.request.split(limit).length, 2);
+    assert.match(envelope.request, /修复缺陷/);
+    assert.match(envelope.request, /【平台写入范围锁】仅 src\/a.ts/);
+    assert.equal(envelope.request.split('<<<STUDIO_WRITE ').length, 2);
+    if (projectOnly) assert.match(envelope.request, /限定在项目目录：C:\/fixture/);
+    assert.doesNotMatch(result.system + result.user, /完全权限|原生|满血|MCP|严禁输出|增量消息/);
+  }
+});

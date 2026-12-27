@@ -1,6 +1,6 @@
 # MESH Desktop Beta
 
-**Windows source preview · v1.8.24-beta.1**
+**Windows source preview · v1.8.25-beta.1**
 
 MESH is a local workspace for coordinating AI agents on Windows. Give a task to one agent or a team, see what each member did, and review the results. If a run stalls, you can pause it, replace a member, or pick it up again after a restart.
 
@@ -24,6 +24,12 @@ Use a trusted ZIP and a dedicated Beta data folder. This installer never downloa
 Open **Export diagnostic logs** in the project, choose the last five runs or a single run, and check the preview before saving the JSON. MESH does not send the file anywhere. The report uses anonymous references, relative timestamps, structured status and error codes. Please review it before sharing.
 
 For Claude Code, open **Accounts → Claude Code → Check isolation (free)**. The Windows Beta defaults to isolation discovery off. If you already provisioned the dedicated [MESH-Probe environment](sandbox/wsl/README.md), set `$env:MESH_BETA_SANDBOX = "wsl:MESH-Probe"` in PowerShell and start the Beta from that shell. The status check uses no model quota. Live evidence requires a separate, explicit subscription test. A Linux result for the same version can grant read-only access on Windows. A different version requires fresh evidence. No WSL distribution or Claude login is installed by this ZIP.
+
+### Native project tools
+
+For local Claude Code development, use a Git workspace and select workspace permission. MESH checks that Windows and the isolated CLI use the same Claude subscription and organization. The verified Linux build runs on a copy. Install `bubblewrap` and `socat` inside your dedicated MESH-Probe environment before using native shell commands. The Windows host and team runner keep their own grants. Existing linked conversations stay in platform mode.
+
+The Accounts panel checks for client version and file changes without sending model requests. Live probes still require confirmation and consume subscription quota. A changed build needs fresh evidence. The panel distinguishes the host permission from native project readiness. Grok Build uses text and MESH tools. Local DeepSeek Harness discovery permits model listing only. Native DeepSeek Harness and MiniMax Code tasks require verified isolated ACP builds.
 
 ### Run without installing
 

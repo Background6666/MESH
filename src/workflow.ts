@@ -13,7 +13,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { effectiveCliToolMode, providerQuota } from './external.ts';
 import { createCloudRun, Studio } from './studio.ts';
 import type { CloudRun, MeteredModelResponse } from './studio.ts';
-import { intBetween, isExternalProvider, pauseKindForError, requiredText, StudioError } from './types.ts';
+import { intBetween, isExternalProvider, isHarnessProvider, pauseKindForError, requiredText, StudioError } from './types.ts';
 import type { AccountBinding, BudgetTier, CheckMode, CustomPermissionPolicy, DeliverableTestEvidence, DeliverableVersion, ExecutionMode, ExternalProvider, Member, PauseKind, PermissionAction, PermissionLevel, PolicyDecision, Provider, ProviderQuota, RunOptions, RunWorktree, SelfVerifyStatus, StepOperation, ToolMode } from './types.ts';
 import {
   applyFileDirectives,
@@ -5230,7 +5230,8 @@ export class Workflow {
         const canReadEvidence = (row: EvidenceRow) => evidenceAllowed(row, workDir, isHostWide());
         const nativeRequested = allowTools
           && state.requestedToolMode === 'native_full'
-          && ['codex', 'antigravity', 'claude-code'].includes(model.provider)
+          && (['codex', 'antigravity', 'claude-code'].includes(model.provider)
+            || (isHarnessProvider(model.provider) && getPolicy().level === 'workspace'))
           && (isHostWide() || (Boolean(workDir) && (getPolicy().level === 'workspace' || getPolicy().level === 'full_access')));
         const usesNativeCli = nativeRequested && isExternalProvider(model.provider)
           && effectiveCliToolMode(model.provider, 'native_full', !isHostWide()) === 'native_full';

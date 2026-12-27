@@ -64,9 +64,9 @@ export const HARNESS_SPECS: Record<HarnessId, HarnessSpec> = {
       '项目范围满血配置（codexScopedFullConfig：web_search="cached"、features.* 开关、仅显式授权时 multi_agent=true）在 MESH-Probe 内 Linux 构建上的实际生效；未知配置值会让会话启动失败（fail-closed，不回退宿主机）'],
   },
   'claude-code': {
-    id: 'claude-code', name: 'Claude Code', category: 'cli_agent', protocol: 'cli', product: 'Claude Code CLI 2.1.334 (claude -p --output-format json)',
+    id: 'claude-code', name: 'Claude Code', category: 'cli_agent', protocol: 'cli', product: 'Claude Code CLI (claude -p --output-format json)',
     officialSource: 'https://code.claude.com/docs/en/setup', sandboxBinary: '/opt/mesh-probe/claude-2.1.334', integrated: true,
-    verified: ['MESH-Probe 已有固定版本 2.1.334 的 root 拥有构建与七项边界探测驱动',
+    verified: ['MESH-Probe 验证 root 持有的实际构建、版本、哈希和七项平台检测',
       '-p --output-format json 输出与 MESH 现有解析一致（parseClaude）'],
     unverified: ['原生工具模式（Read/Edit/Write/Glob/Grep/Bash）在 MESH-Probe 内的真实会话（本轮未调用模型）'],
   },
@@ -144,6 +144,15 @@ export function harnessEnv(id: HarnessId): Record<string, string> {
 }
 
 const claudeNativeTools = ['Read', 'Edit', 'Write', 'Glob', 'Grep', 'Bash'];
+// Platform probes use no native tools. Require a second OS sandbox for shell operations on the copy.
+const claudeProjectSettings = JSON.stringify({
+  sandbox: { enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
+    network: { allowedDomains: [], allowLocalBinding: false },
+    filesystem: { denyRead: ['/home/probe/.claude', '/home/probe/.claude.json', '/home/probe/.codex', '/home/probe/.ssh'],
+      denyWrite: ['/home/probe', '.git', '.claude'] } },
+  permissions: { deny: ['Read(//home/**)', 'Edit(//home/**)', 'Read(//root/**)', 'Read(//proc/**)',
+    'Edit(./.claude/**)', 'Edit(./.git/**)', 'WebSearch', 'WebFetch'] },
+});
 const manifestArg = /^(?:--?[a-z][a-z0-9-]{0,40}(?:=[A-Za-z0-9._:/-]{1,64})?|[a-z][a-z0-9._-]{0,40})$/;
 
 export type HarnessLaunch = { argv: string[]; env: Record<string, string>; stdin: string };
@@ -169,7 +178,8 @@ export function harnessLaunch(spec: HarnessSpec, input: { system: string; prompt
     const turns = Math.max(4, Math.min(30, input.maxTurns ?? 10));
     return {
       argv: [spec.sandboxBinary, '-p', '--output-format', 'json', '--no-session-persistence', '--max-turns', String(turns),
-        '--tools', claudeNativeTools.join(','), '--allowedTools', ...claudeNativeTools, ...claudeIsolationArgs(false),
+        '--tools', claudeNativeTools.join(','), '--allowedTools', 'Read(./**)', 'Edit(./**)', 'Write(./**)', 'Glob', 'Grep', 'Bash',
+        ...claudeIsolationArgs(false), '--settings', claudeProjectSettings,
         '--system-prompt', input.system, ...(input.effort ? ['--effort', input.effort] : []),
         ...(input.model && input.model !== 'default' ? ['--model', input.model] : [])],
       env, stdin: input.prompt,
@@ -881,6 +891,7 @@ export type HarnessRuntimeDeps = {
   transport: ProbeTransport;
   evidence(provider: string): Promise<HarnessEvidence | null> | HarnessEvidence | null;
   audit?(receipt: HarnessReceipt): void;
+  verifyClaude?(signal?: AbortSignal): Promise<void>;
   now?: () => number; ttlMs?: number; readyMs?: number;
 };
 
@@ -906,6 +917,10 @@ export class HarnessRuntime {
   async grant(provider: string, need: Exclude<HarnessLevel, 'refused'> = 'execute', signal?: AbortSignal): Promise<HarnessGrant> {
     const { spec, build, fingerprint } = await this.inspect(provider, signal);
     const judged = judgeEvidence(build, fingerprint, await this.deps.evidence(spec.id), this.now(), this.deps.ttlMs);
+    if (provider === 'claude-code' && judged.level === 'execute' && this.deps.verifyClaude) {
+      try { await this.deps.verifyClaude(signal); }
+      catch (error) { this.last.delete(provider); throw error; }
+    }
     this.last.set(provider, { level: judged.level, at: this.now() });
     if (rank[judged.level] < rank[need]) throw denied(spec.name + '：' + judged.reasons.join(''), 'needs_probe');
     return { provider: spec.id, spec, level: judged.level as Exclude<HarnessLevel, 'refused'>, build, fingerprint, reasons: judged.reasons };
@@ -1092,7 +1107,12 @@ export class HarnessRuntime {
       return { response, receipt };
     }
     // Revocation: the build, sign-in, hardening or evidence may have changed while the agent ran.
-    try { await this.grant(provider, 'execute', input.signal); }
+    try {
+      const latest = await this.grant(provider, 'execute', input.signal);
+      if (latest.fingerprint !== grant.fingerprint || latest.build.sha256 !== grant.build.sha256) {
+        throw denied('执行期间构建或加固配置发生变化。');
+      }
+    }
     catch (error) {
       if (error instanceof StudioError && error.code === 'RUN_STOPPED') { finish('stopped'); throw error; }
       finish('revoked', (error as Error).message);

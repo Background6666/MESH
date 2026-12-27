@@ -1,6 +1,6 @@
 import { dirname, join, resolve } from 'node:path';
 import { existsSync } from 'node:fs';
-import { StudioError } from './types.ts';
+import { isHarnessProvider, StudioError } from './types.ts';
 import type { CustomPermissionPolicy, PermissionAction, PermissionLevel, PolicyDecision, Provider, ToolMode } from './types.ts';
 
 export const PERMISSION_LEVEL_LABELS: Record<PermissionLevel, string> = {
@@ -84,6 +84,9 @@ export function normalizeToolMode(value: unknown): ToolMode | undefined {
 }
 
 export function resolveToolMode(provider: Provider, policy: EffectivePolicy, requested?: ToolMode): ToolMode {
+  if (isHarnessProvider(provider)) {
+    return requested === 'native_full' && policy.level === 'workspace' ? 'native_full' : 'platform';
+  }
   if (provider !== 'codex' && provider !== 'antigravity' && provider !== 'claude-code') return 'platform';
   if (requested === 'platform') return 'platform';
   if (requested === 'native_full') return policy.level === 'full_access' || policy.level === 'workspace' ? 'native_full' : 'platform';
