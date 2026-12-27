@@ -11,7 +11,8 @@ import { copyFile, readFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { StudioError } from './types.ts';
-import { writeUpdateStatus } from './self-update-helper.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { clearOwner, lockRelease, readOwner, recoverRelease, saveOwner, writeUpdateStatus } from './self-update-helper.ts';
 import type { HelperPlan } from './self-update-helper.ts';
 
 // Build output and local state that never belong in a release.
@@ -67,11 +68,33 @@ export function listBuildFiles(source: string) {
   return files;
 }
 
+export function buildDigest(source: string, options?: { excludeMobileDist?: boolean }) {
+  const hash = createHash('sha256');
+  for (const { rel } of listBuildFiles(source)) {
+    if (options?.excludeMobileDist && rel.startsWith('mobile-ios/dist/')) continue;
+    const bytes = readFileSync(join(source, rel));
+    hash.update(JSON.stringify([rel, bytes.length])).update(bytes);
+  }
+  return hash.digest('hex');
+}
+
 const sha256 = async (file: string) => createHash('sha256').update(await readFile(file)).digest('hex');
+
+function exactRelease(target: string, files: ReturnType<typeof listBuildFiles>) {
+  if (lstatSync(target).isSymbolicLink()) return false;
+  const expected = new Set(files.map(f => f.rel));
+  const walk = (prefix: string): boolean => readdirSync(join(target, prefix), { withFileTypes: true }).every(entry => {
+    const rel = prefix ? prefix + '/' + entry.name : entry.name;
+    return entry.isDirectory() ? walk(rel) : entry.isFile() && expected.delete(rel);
+  });
+  return walk('') && !expected.size;
+}
 
 export class SelfUpdate {
   private readonly layout: InstallLayout | string;
   private readonly srcDir: string;
+  private readonly initialPointer?: string;
+  private lock?: DatabaseSync;
   private readonly deps: {
     port: number;
     busyRuns: () => string[];
@@ -88,10 +111,33 @@ export class SelfUpdate {
     this.deps = deps;
     this.srcDir = srcDir;
     this.layout = findInstall(srcDir, env);
+    if (typeof this.layout !== 'string') {
+      this.initialPointer = readFileSync(this.layout.releaseFile, 'utf8');
+      this.recover();
+    }
   }
 
   private get statusFile() {
     return typeof this.layout === 'string' ? '' : join(this.layout.dataDir, 'self-update', 'status.json');
+  }
+
+  private recover() {
+    if (typeof this.layout === 'string' || this.running || this.lock) return;
+    const file = this.layout.releaseFile;
+    if (!existsSync(file + '.update.json')) return;
+    try {
+      const lock = lockRelease(file);
+      if (!lock) return;
+      try { recoverRelease(file, this.statusFile); } finally { lock.close(); }
+    } catch { /* A live handoff or unresolved recovery must keep new updates blocked. */ }
+  }
+
+  private pointerChanged() {
+    if (typeof this.layout === 'string') return false;
+    try {
+      const current = readFileSync(this.layout.releaseFile, 'utf8');
+      return current !== this.initialPointer || JSON.parse(current.replace(/^\uFEFF/, '')).active !== this.layout.current;
+    } catch { return true; }
   }
 
   availability() {
@@ -101,6 +147,7 @@ export class SelfUpdate {
   }
 
   status(): (UpdateStatus & { stale: boolean }) | null {
+    this.recover();
     if (!this.statusFile || !existsSync(this.statusFile)) return null;
     try {
       const status = JSON.parse(readFileSync(this.statusFile, 'utf8')) as UpdateStatus;
@@ -134,21 +181,28 @@ export class SelfUpdate {
     let reuse = false;
     const target = join(layout.releasesDir, to);
     if (versionPattern.test(version) && existsSync(target)) {
-      const same = await Promise.all(files.map(async file => existsSync(join(target, file.rel))
-        && await sha256(join(target, file.rel)) === await sha256(join(source, file.rel))));
-      if (same.every(Boolean)) reuse = true;
+      if (exactRelease(target, files) && buildDigest(target) === buildDigest(source)) reuse = true;
       else problems.push('releases/' + to + ' 已存在且内容与新版本不同，为避免覆盖已安装的版本已停止。');
     }
     const busy = this.deps.busyRuns();
     if (busy.length) problems.push('有 ' + busy.length + ' 个任务正在运行（' + busy.slice(0, 3).join('、') + '），请等它们结束或暂停后再更新。');
     const current = this.status();
-    if ((current?.result === 'running' && !current.stale) || this.running) problems.push('已有一次更新正在进行。');
+    if (this.pointerChanged()) problems.push('release.json 已改变，请重新打开 MESH。');
+    if ((current?.result === 'running' && !current.stale) || this.running || readOwner(layout.releaseFile)) problems.push('已有一次更新正在进行。');
     return { from: layout.current, to, source: resolve(source), files: files.length, bytes, reuse, problems };
   }
 
-  async start(sourceInput: unknown) {
+  get switching() {
+    const status = this.status();
+    return this.running !== null || (status?.result === 'running' && !status.stale)
+      || (typeof this.layout !== 'string' && (this.pointerChanged() || existsSync(this.layout.releaseFile + '.update.json')));
+  }
+
+  async start(sourceInput: unknown, expectedDigest?: string) {
     const check = await this.check(sourceInput);
     if (check.problems.length) throw new StudioError('UPDATE_BLOCKED', check.problems.join(' '));
+    if (this.running) throw new StudioError('UPDATE_BLOCKED', '已有更新正在进行。');
+    if (expectedDigest && buildDigest(check.source) !== expectedDigest) throw new StudioError('UPDATE_BLOCKED', '候选版本与测试结果不符。');
     const now = new Date().toISOString();
     const status: UpdateStatus = {
       id: randomUUID(), from: check.from, to: check.to, source: check.source, startedAt: now, updatedAt: now,
@@ -156,14 +210,42 @@ export class SelfUpdate {
       steps: stepOrder.map(key => ({ key, state: key === 'inspect' ? 'done' : 'pending', detail: '' })),
     };
     status.steps[0].detail = check.files + ' 个文件，' + (check.bytes / 1048576).toFixed(1) + ' MB';
-    this.save(status);
-    this.running = this.run(status, check).catch(error => {
+    const layout = this.layout as InstallLayout;
+    const lock = lockRelease(layout.releaseFile);
+    if (!lock) throw new StudioError('UPDATE_BLOCKED', '已有一次更新正在进行。');
+    const releaseBefore = this.initialPointer!;
+    const releaseAfter = JSON.stringify({ ...JSON.parse(releaseBefore.replace(/^\uFEFF/, '')), active: check.to,
+      previous: check.from, pending: null, updatedAt: now, meshUpdateId: status.id }, null, 2);
+    try {
+      this.lock = lock;
+      if (readOwner(layout.releaseFile) || this.pointerChanged() || this.deps.busyRuns().length)
+        throw new StudioError('UPDATE_BLOCKED', '发布指针或运行状态已改变。');
+      saveOwner(layout.releaseFile, { id: status.id, releaseBefore, releaseAfter, statusFile: this.statusFile });
+      this.save(status, true);
+    } catch (error) {
+      this.lock = undefined;
+      lock.close();
+      throw error;
+    }
+    this.running = this.run(status, check, releaseBefore, releaseAfter, expectedDigest).catch(error => {
+      if (!this.lock) {
+        const guard = lockRelease(layout.releaseFile, true);
+        if (!guard) return;
+        try { recoverRelease(layout.releaseFile, this.statusFile, status.id); }
+        finally { guard.close(); }
+        return;
+      }
+      const current = this.status();
+      if (current?.id !== status.id || current.result !== 'running') return;
       status.result = 'failed';
-      status.message = '更新没有完成，当前版本 ' + check.from + ' 保持不变：' + (error instanceof Error ? error.message : String(error));
+      status.message = '更新没有完成：' + (error instanceof Error ? error.message : String(error));
       const active = status.steps.find(step => step.state === 'running');
       if (active) active.state = 'failed';
       this.save(status);
-    }).finally(() => { this.running = null; });
+    }).finally(() => {
+      try { if (this.lock) clearOwner(layout.releaseFile, status.id); }
+      finally { this.lock?.close(); this.lock = undefined; this.running = null; }
+    });
     return status;
   }
 
@@ -172,13 +254,14 @@ export class SelfUpdate {
     return this.running ?? Promise.resolve();
   }
 
-  private save(status: UpdateStatus) {
+  private save(status: UpdateStatus, first = false) {
+    if (!first && this.status()?.id !== status.id) throw Error('更新状态归属已改变。');
     status.updatedAt = new Date().toISOString();
     mkdirSync(dirname(this.statusFile), { recursive: true });
     writeUpdateStatus(this.statusFile, status);
   }
 
-  private async run(status: UpdateStatus, check: UpdateCheck) {
+  private async run(status: UpdateStatus, check: UpdateCheck, releaseBefore: string, releaseAfter: string, expectedDigest?: string) {
     const layout = this.layout as InstallLayout;
     const step = (key: StepKey) => status.steps.find(item => item.key === key)!;
     const target = join(layout.releasesDir, check.to);
@@ -220,6 +303,7 @@ export class SelfUpdate {
         }
         verify.state = 'done';
         verify.detail = '已逐个比对 ' + files.length + ' 个文件的 SHA-256';
+        if (expectedDigest && buildDigest(staging) !== expectedDigest) throw new Error('复制结果与通过测试的版本不一致。');
         renameSync(staging, target);
         this.save(status);
       } catch (error) {
@@ -229,15 +313,24 @@ export class SelfUpdate {
     }
 
     // The database stays where it is and is never rewritten by the update. The copy is only for manual recovery.
+    if (!exactRelease(target, files) || buildDigest(target) !== (expectedDigest ?? buildDigest(check.source))) throw new Error('安装目录与通过测试的版本不一致。');
+    if (this.deps.busyRuns().length) throw new Error('运行状态发生变化，请等任务结束后重试。');
     const backup = step('backup');
     backup.state = 'running';
     this.save(status);
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '');
-    const backupDir = join(layout.root, 'backups', 'pre-' + check.to + '-self-update-' + stamp);
+    const backupDir = join(layout.root, 'backups', 'pre-' + check.to + '-self-update-' + stamp + '-' + status.id.slice(0, 8));
     mkdirSync(backupDir, { recursive: true });
-    const releaseBefore = readFileSync(layout.releaseFile, 'utf8').replace(/^﻿/, '');
+    if (this.pointerChanged()) throw Error('release.json 已改变。');
     copyFileSync(layout.releaseFile, join(backupDir, 'release.json'));
-    this.deps.backupDatabase(join(backupDir, 'studio.sqlite'));
+    const backupFile = join(backupDir, 'studio.sqlite');
+    this.deps.backupDatabase(backupFile);
+    let projectIds: string[] | undefined;
+    if (existsSync(join(layout.dataDir, 'studio.sqlite'))) {
+      const db = new DatabaseSync(backupFile, { readOnly: true });
+      try { projectIds = db.prepare('SELECT id FROM projects').all().map(row => String(row.id)); }
+      finally { db.close(); }
+    }
     Object.assign(backup, { state: 'done', detail: backupDir });
     status.backupDir = backupDir;
     step('switch').state = 'running';
@@ -248,27 +341,41 @@ export class SelfUpdate {
     const helper = join(helperDir, 'helper-' + status.id.slice(0, 8) + '.ts');
     copyFileSync(join(this.srcDir, 'self-update-helper.ts'), helper);
     const plan: HelperPlan = {
-      id: status.id.slice(0, 8), releasesDir: layout.releasesDir, releaseFile: layout.releaseFile, releaseBefore,
+      id: status.id, releasesDir: layout.releasesDir, releaseFile: layout.releaseFile, releaseBefore, releaseAfter, projectIds,
       from: check.from, to: check.to, port: this.deps.port, oldPid: this.deps.oldPid ?? process.pid, nodePath: process.execPath,
       statusFile: this.statusFile, logDir: helperDir,
       healthTimeoutMs: this.deps.healthTimeoutMs ?? 90_000, exitTimeoutMs: this.deps.exitTimeoutMs ?? 20_000,
     };
     const planFile = join(helperDir, 'plan-' + plan.id + '.json');
     writeFileSync(planFile, JSON.stringify(plan, null, 2));
-    const child = spawn(process.execPath, [helper, planFile], { detached: true, stdio: 'ignore', windowsHide: true, cwd: helperDir });
-    child.unref();
     const deadline = Date.now() + (this.deps.switchTimeoutMs ?? 15_000);
-    while (Date.now() < deadline) {
+    if (this.pointerChanged() || readOwner(layout.releaseFile)?.id !== status.id || this.status()?.id !== status.id) {
+      throw Error('更新交接前发布指针或状态已改变。');
+    }
+    saveOwner(layout.releaseFile, { id: status.id, releaseBefore, releaseAfter, statusFile: this.statusFile,
+      handoffUntil: deadline, parentPid: process.pid });
+    this.lock!.close();
+    this.lock = undefined;
+    const child = spawn(process.execPath, [helper, planFile], { detached: true, stdio: 'ignore', windowsHide: true,
+      cwd: helperDir, env: { ...process.env, AI_STUDIO_HOME: resolve(layout.dataDir) } });
+    let exited = false;
+    child.once('exit', () => { exited = true; });
+    child.once('error', () => { exited = true; });
+    child.unref();
+    while (!exited && Date.now() < deadline) {
       const current = this.status();
-      if (current?.steps.find(item => item.key === 'switch')?.state === 'done') {
+      if (!current || current.id !== status.id || current.result !== 'running') break;
+      if (current.steps.find(item => item.key === 'switch')?.state === 'done') {
+        if (readFileSync(layout.releaseFile, 'utf8') !== releaseAfter || readOwner(layout.releaseFile)?.id !== status.id) break;
         this.deps.shutdown();
         return;
       }
-      await new Promise(done => setTimeout(done, 200));
+      await new Promise(done => setTimeout(done, 100));
     }
-    // A helper that has not switched yet must not switch later behind a status that says the update failed.
-    try { if (child.pid) process.kill(child.pid); } catch {}
-    if (readFileSync(layout.releaseFile, 'utf8').replace(/^﻿/, '') !== releaseBefore) writeFileSync(layout.releaseFile, releaseBefore);
-    throw new Error('更新助手没有在规定时间内切换版本，release.json 保持更新前内容');
+    if (!exited) {
+      child.kill();
+      for (let n = 0; n < 100 && !exited; n++) await new Promise(done => setTimeout(done, 20));
+    }
+    throw Error('更新助手未确认切换。');
   }
 }

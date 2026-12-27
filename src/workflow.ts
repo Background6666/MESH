@@ -7,6 +7,7 @@ import type { HeldReply } from './readonly-reply.ts';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readdirSync, existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { iterationPathAllowed } from './self-iteration.ts';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { effectiveCliToolMode, providerQuota } from './external.ts';
 import { createCloudRun, Studio } from './studio.ts';
@@ -116,11 +117,23 @@ function directReadOnlyRequested(task: string) {
   return /仅(?:做)?只读|只做(?:检查|审查|分析)|(?:不要|禁止)(?:修改|改动|写入)(?:任何)?文件|\b(?:read[- ]only (?:check|review|inspection)|keep (?:it|the workspace) read[- ]only|(?:do not|don't) (?:change|edit|write|modify) (?:any files|files|the (?:code|workspace)))\b/i.test(task);
 }
 
+// The target can come before the verb in Chinese, e.g. "在 main.gd 里把速度改为 2".
+function locatedEditTarget(command: string) {
+  const match = /^(?:只|仅)?在\s*[\x60'"]?([\w./-]+\.[a-z][a-z\d]{0,9})[\x60'"]?\s*(?:里面|里|中|内)\s*(?:(?:把|将).{1,100}(?:改成|改为|替换为|换成|改一下)|(?:修复|修改|新增|添加|删除|写入|更改|实现)(?!方案|建议|思路|计划))/i.exec(command);
+  return match ? normalizeRelPath(match[1]) : null;
+}
+
+// An unsolicited claim must be checked, but it must never itself trigger a request to write.
+function claimsFileEdit(answer: string) {
+  return /^(?:(?:我|我们)?(?:已经|已)(?:成功)?(?:修改|修复|改写|编辑|更新|创建|写入|删除)(?:了)?|(?:I|we) (?:have )?(?:modified|fixed|edited|updated|created|deleted|wrote)\s+)[ \t\x60'"*]*[\w./-]+\.[a-z][a-z\d]{0,9}\b/im.test(answer.trim());
+}
+
 export function directWriteRequested(task: string) {
   if (directReadOnlyRequested(task)) return false;
-  const clauses = task.split(/[。；;\n]|\band\s+(?=(?:fix|edit|patch|modify|implement|update)\b)|(?:再|然后|就)(?=修复|修改|改动|添加|实现)/i);
+  const clauses = task.split(/[。\n]|[；;](?!\s*(?:改成|改为|替换为|换成))|\band\s+(?=(?:fix|edit|patch|modify|implement|update)\b)|(?:再|然后|就)(?=修复|修改|改动|添加|实现)/i);
   return clauses.some(clause => {
     const command = clause.trim().replace(/^(?:(?:[-*]|\d+[.)])\s+)?(?:(?:please|can you|could you)\s+|请(?:帮我|帮忙)?\s*|帮(?:我|忙)\s*)?/i, '');
+    if (locatedEditTarget(command)) return true;
     return /^(?:(?:fix|edit|patch|modify|implement|refactor)\s+|(?:add|change|update|create|delete|write|remove|replace)\b[^。\n]{0,100}(?:\b(?:files?|code|tests?|function|module|repository)\b|\.[a-z\d]{1,10}\b))/i.test(command)
       || /^(?:仅|只|直接)?(?:编辑|修正|修复|修改|改动|改写|重构|实现|直接改)(?!方案|建议|思路|意见|计划)|^(?:把|将).{1,90}(?:改成|改为|改一下|替换为|换成)|^(?:新增|添加|删除|更新|创建|写入).{0,70}(?:文件|源码|代码|函数|模块|测试|\.[a-z\d]{1,10}\b)/i.test(command)
       // Colloquial: "改 math.js 为加法", "改一下 player.gd", "math.js 改成加法".
@@ -129,8 +142,28 @@ export function directWriteRequested(task: string) {
 }
 
 function directTargets(task: string) {
-  return [...task.matchAll(/(?:^|[\s\x60'"(（,，;；、：\p{Script=Han}])((?:\.?\.?\/)?[\w./-]+\.[a-z\d]{1,10})(?=$|[\s\x60'"),，。;；:：、\p{Script=Han}])/giu)]
+  return [...task.matchAll(/(?:^|[\s\x60'"(（,，;；、：\p{Script=Han}])((?:\.?\.?\/)?[\w./-]+\.[a-z\d]{1,10})(?=$|\.(?:\s|$)|[\s\x60'"),，。;；:：、\p{Script=Han}])/giu)]
     .map(match => normalizeRelPath(match[1]));
+}
+
+// Only bind paths that are direct objects of an edit. Examples, references and test commands can name other files.
+function explicitEditTargets(task: string) {
+  const command = task.trim().replace(/^(?:(?:please|can you|could you)\s+|请(?:帮我|帮忙)?\s*|帮(?:我|忙)\s*)/i, '');
+  const located = locatedEditTarget(command);
+  if (located) return [located];
+  const prefix = /^(?:(?:fix|edit|patch|modify|refactor|change|update|create|delete|write|remove|replace)\s+(?:the file\s+)?|(?:仅|只|直接)?(?:编辑|修正|修复|修改|改动|改写|重构|改一下|改|更新|删除|创建|写入|把|将)\s*)/i.exec(command);
+  if (!prefix) return [];
+  const paths: string[] = [];
+  let rest = command.slice(prefix[0].length);
+  for (;;) {
+    const file = /^[\x60'"]?([\w./-]+\.[a-z][a-z\d]{0,9})[\x60'"]?(?=$|\.(?:\s|$)|[\s,，。;；:：、\p{Script=Han}])/iu.exec(rest);
+    if (!file) break;
+    paths.push(normalizeRelPath(file[1]));
+    const next = /^\s*(?:[,，、]|and\s+|和|与|及)\s*/i.exec(rest.slice(file[0].length));
+    if (!next) break;
+    rest = rest.slice(file[0].length + next[0].length);
+  }
+  return paths;
 }
 
 export function verifiedDirectNoop(task: string, answer: string, inspected: ReadonlySet<string>) {
@@ -332,6 +365,7 @@ type StepOptions = {
   readOnly?: boolean;
   strictOwnedPaths?: boolean;
   trustedProtocol?: string;
+  platformFileReply?: boolean;
   dependencies?: string[];
 };
 
@@ -419,6 +453,7 @@ function normalizeMaxReworkRounds(raw: unknown): number | null {
 export type RunCheckpointState = {
   memberControls?: SeatState;
   heldReadonlyReply?: HeldReply;
+  iterationBindings?: Record<string, AccountBinding>;
   directExecution?: boolean;
   directNoopTargets?: string[];
   godotProof?: { key: string; checks: DeliverableTestEvidence['checks']; image?: DeliverableTestEvidence['sceneImage']; regressions: number };
@@ -1682,10 +1717,10 @@ export class Workflow {
       normalized = null;
     } else {
       const n = typeof rawHardLimit === 'number' ? rawHardLimit : Number(rawHardLimit);
-      if (!Number.isFinite(n) || n < 50_000) {
-        throw new StudioError('INVALID_INPUT', '预算上限至少为 50,000 Token（或设为无上限）。');
+      if (!Number.isSafeInteger(n) || n < 1 || n > 20_000_000) {
+        throw new StudioError('INVALID_INPUT', '请输入 1 到 20,000,000 之间的整数 Token 上限，或明确选择无上限。');
       }
-      normalized = Math.min(20_000_000, Math.round(n));
+      normalized = n;
     }
 
     const active = this.activeRuns.get(runId);
@@ -2370,7 +2405,14 @@ export class Workflow {
     };
   }
 
+  updateInProgress?: () => boolean;
+  hasRunningWork() {
+    return this.activeRuns.size > 0 || this.restoringProjects.size > 0
+      || Boolean(this.studio.store.db.prepare("SELECT 1 FROM studio_runs WHERE state='RUNNING' LIMIT 1").get());
+  }
+
   assertProjectIdle(projectId: string) {
+    if (this.updateInProgress?.()) throw new StudioError('BUSY', '正在更新 MESH，请在重启后再试。');
     if (this.restoringProjects.has(projectId)) throw new StudioError('BUSY', '正在回滚文件，请等回滚结束后再继续。');
     if ([...this.activeRuns.values()].some(run => run.projectId === projectId)
       || this.studio.store.db.prepare("SELECT 1 FROM studio_runs WHERE project_id=? AND state='RUNNING' LIMIT 1").get(projectId)) {
@@ -3471,6 +3513,7 @@ export class Workflow {
     checkpointState.sessionTargetMemberId = sessionTargetMemberId;
     if (linkedSession) checkpointState.sessionRecipients = sessionTargetMemberId ? [sessionTargetMemberId] : members.map(member => member.id);
     checkpointState.teamFileScope = teamScope;
+    checkpointState.iterationBindings = runOptions?.iterationBindings;
     checkpointState.deadlineAt = normalizeDeadline(runOptions, startedAt);
     checkpointState.permissionLevel = permissionLevel;
     checkpointState.customPolicy = customPolicy;
@@ -4083,73 +4126,81 @@ export class Workflow {
     };
     this.activeRuns.set(id, activeHandle);
     armDeadline();
+    const isDbClosed = (err: unknown) => err instanceof Error && /database is not open/i.test(err.message);
     void this.execute(id, projectId, prompt, general, reviewer, leaders, participants, checkpointState, cloud, stopControl, activeHandle, resuming).catch(error => {
-      if (stopControl.mode === 'deadline') return;
-      this.studio.store.atomic(() => {
-        checkpointState.tokenBudget = budget.snapshot();
-        checkpointState.permissionLevel = activeHandle.policy.level;
-        checkpointState.customPolicy = activeHandle.policy.custom;
-        const phase = this.inferPhase(checkpointState, leaders, participants, checkpointState.checkMode === 'self' || Boolean(reviewer));
-        if (stopControl.requested || (error instanceof DispatchStopped && stopControl.requested)) {
-          if (stopControl.mode === 'stop') {
-            this.saveCheckpoint(id, projectId, phase, checkpointState, { pauseKind: 'USER', blockedTask: '手动停止' });
-            db.prepare("UPDATE studio_runs SET state='STOPPED' WHERE id=? AND state IN ('RUNNING','PAUSED')").run(id);
+      if (stopControl.mode === 'deadline' || isDbClosed(error)) return;
+      try {
+        this.studio.store.atomic(() => {
+          checkpointState.tokenBudget = budget.snapshot();
+          checkpointState.permissionLevel = activeHandle.policy.level;
+          checkpointState.customPolicy = activeHandle.policy.custom;
+          const phase = this.inferPhase(checkpointState, leaders, participants, checkpointState.checkMode === 'self' || Boolean(reviewer));
+          if (stopControl.requested || (error instanceof DispatchStopped && stopControl.requested)) {
+            if (stopControl.mode === 'stop') {
+              this.saveCheckpoint(id, projectId, phase, checkpointState, { pauseKind: 'USER', blockedTask: '手动停止' });
+              db.prepare("UPDATE studio_runs SET state='STOPPED' WHERE id=? AND state IN ('RUNNING','PAUSED')").run(id);
+              return;
+            }
+            this.saveCheckpoint(id, projectId, phase, checkpointState, {
+              pauseKind: 'USER',
+              blockedTask: '手动暂停',
+            });
+            db.prepare("UPDATE studio_runs SET state='PAUSED' WHERE id=? AND state='RUNNING'").run(id);
             return;
           }
-          this.saveCheckpoint(id, projectId, phase, checkpointState, {
-            pauseKind: 'USER',
-            blockedTask: '手动暂停',
-          });
-          db.prepare("UPDATE studio_runs SET state='PAUSED' WHERE id=? AND state='RUNNING'").run(id);
-          return;
-        }
-        const paused = error instanceof PauseStop;
-        const message = error instanceof PauseStop || error instanceof StudioError ? error.message : '团队运行中断。';
-        let shouldScheduleAutoResume = false;
-        let nextAutoResumeAttempt = 0;
-        if (paused) {
-          const key = error.taskKey ?? error.task;
-          if (error.pauseKind === 'CLI' && !/模型回复被输出上限截断/.test(error.reason)
-              && !checkpointState.teamFileScope && !checkpointState.pendingRevertSnapshot
-              && !checkpointState.automaticRecoveries?.[key] && (checkpointState.automaticRecoveries || !checkpointState.autoResumeCount)) {
-            (checkpointState.automaticRecoveries ??= {})[key] = 'resume';
-            shouldScheduleAutoResume = true;
-            nextAutoResumeAttempt = 1;
-          }
-          this.saveCheckpoint(id, projectId, phase, checkpointState, {
-            pauseKind: error.pauseKind,
-            blockedProvider: error.provider,
-            blockedModel: error.model,
-            blockedMemberId: error.member.id,
-            blockedTask: error.task,
-            resetAt: error.resetAt,
-          });
-          this.push(id, null, error.member.id, 'PROJECT_PAUSED', message);
-          if (error.pauseKind !== 'APPROVAL') {
-            this.push(id, null, error.member.id, 'RUN_ALERT', JSON.stringify({
-              projectId, runId: id, targetType: 'node', targetId: error.member.id,
-              who: error.member.name, step: error.task, reason: message, projectPaused: true,
-            }));
-          }
-          db.prepare("UPDATE studio_runs SET state='PAUSED' WHERE id=? AND state='RUNNING'").run(id);
+          const paused = error instanceof PauseStop;
+          const message = error instanceof PauseStop || error instanceof StudioError ? error.message : '团队运行中断。';
+          let shouldScheduleAutoResume = false;
+          let nextAutoResumeAttempt = 0;
+          if (paused) {
+            const key = error.taskKey ?? error.task;
+            if (error.pauseKind === 'CLI' && !/模型回复被输出上限截断/.test(error.reason) && !checkpointState.teamFileScope && !checkpointState.pendingRevertSnapshot
+                && !checkpointState.automaticRecoveries?.[key] && (checkpointState.automaticRecoveries || !checkpointState.autoResumeCount)) {
+              (checkpointState.automaticRecoveries ??= {})[key] = 'resume';
+              shouldScheduleAutoResume = true;
+              nextAutoResumeAttempt = 1;
+            }
+            this.saveCheckpoint(id, projectId, phase, checkpointState, {
+              pauseKind: error.pauseKind,
+              blockedProvider: error.provider,
+              blockedModel: error.model,
+              blockedMemberId: error.member.id,
+              blockedTask: error.task,
+              resetAt: error.resetAt,
+            });
+            this.push(id, null, error.member.id, 'PROJECT_PAUSED', message);
+            if (error.pauseKind !== 'APPROVAL') {
+              this.push(id, null, error.member.id, 'RUN_ALERT', JSON.stringify({
+                projectId, runId: id, targetType: 'node', targetId: error.member.id,
+                who: error.member.name, step: error.task, reason: message, projectPaused: true,
+              }));
+            }
+            db.prepare("UPDATE studio_runs SET state='PAUSED' WHERE id=? AND state='RUNNING'").run(id);
 
-        } else {
-          this.saveCheckpoint(id, projectId, phase, checkpointState, {
-            pauseKind: pauseKindForError(error),
-          });
-          this.push(id, null, null, 'ERROR', message);
-          db.prepare("UPDATE studio_runs SET state='FAILED' WHERE id=? AND state='RUNNING'").run(id);
-        }
-        if (shouldScheduleAutoResume) {
-          setTimeout(() => this.scheduleAutoResume(projectId, id, nextAutoResumeAttempt, paused ? error.task : '运行中断'), 0).unref();
-        }
-      });
+          } else {
+            this.saveCheckpoint(id, projectId, phase, checkpointState, {
+              pauseKind: pauseKindForError(error),
+            });
+            this.push(id, null, null, 'ERROR', message);
+            db.prepare("UPDATE studio_runs SET state='FAILED' WHERE id=? AND state='RUNNING'").run(id);
+          }
+          if (shouldScheduleAutoResume) {
+            setTimeout(() => this.scheduleAutoResume(projectId, id, nextAutoResumeAttempt, paused ? error.task : '运行中断'), 0).unref();
+          }
+        });
+      } catch (dbErr) {
+        if (!isDbClosed(dbErr)) throw dbErr;
+      }
     }).finally(() => {
       clearTimeout(deadlineTimer);
       for (const [approvalId, waiter] of [...pendingApprovals.entries()]) {
         pendingApprovals.delete(approvalId);
-        db.prepare("UPDATE studio_approvals SET status='EXPIRED', resolved_at=? WHERE id=? AND status='PENDING'")
-          .run(new Date().toISOString(), approvalId);
+        try {
+          db.prepare("UPDATE studio_approvals SET status='EXPIRED', resolved_at=? WHERE id=? AND status='PENDING'")
+            .run(new Date().toISOString(), approvalId);
+        } catch (dbErr) {
+          if (!isDbClosed(dbErr)) throw dbErr;
+        }
         waiter.reject(new DispatchStopped());
       }
       this.activeRuns.delete(id);
@@ -4529,6 +4580,7 @@ export class Workflow {
         signal: signalForCall(),
         persistSession: persistSessionBase,
         ...(selectedSession ? { requireResume: true } : {}),
+        platformFileReply: opts?.platformFileReply,
         ...(opts?.trustedProtocol ? { trustedProtocol: opts.trustedProtocol } : {}),
         ...(chatMessages?.length ? { chatMessages } : {}),
       } as const;
@@ -4621,6 +4673,16 @@ export class Workflow {
           this.push(id, member.id, null, 'SESSION_RESUMED', `复用持久会话 ${res.sessionId.slice(0, 8)} 续跑（跳过冷启动重扫代码）。`);
         }
       };
+      const checkIterationBinding = (actual?: AccountBinding) => {
+        if (!state.iterationBindings) return;
+        const expected = state.iterationBindings[member.id];
+        if (!expected || !actual || expected.providerId !== actual.providerId || expected.accountId !== actual.accountId
+          || expected.modelId !== actual.modelId || expected.effort !== actual.effort
+          || accounts.get(actual.accountId).billingType !== 'subscription') {
+          throw new StudioError('ITERATION_BINDING_CHANGED', '自迭代账号或模型与本轮授权不符，已阻止调用。');
+        }
+      };
+      checkIterationBinding(bindings?.primary);
       if (!bindings) {
         const directModel = currentModel(member);
         if ((state.untrustedTrigger || state.disallowPayg) && directModel.provider.endsWith('-api')) {
@@ -4653,6 +4715,7 @@ export class Workflow {
           && ((!state.untrustedTrigger && !state.disallowPayg) || accounts.get(b.accountId).billingType !== 'payg'));
       const invoke = async (binding: AccountBinding, costLimitUsd?: number | null, handoff = false) => {
         if (scheduler.isStopped) throw new DispatchStopped();
+        checkIterationBinding(binding);
         const account = accounts.get(binding.accountId);
         if ((state.untrustedTrigger || state.disallowPayg) && account.billingType === 'payg') {
           throw new StudioError(
@@ -4744,7 +4807,7 @@ export class Workflow {
               : `已由项目内可用成员「${peer.peerName}」（${acc.alias || acc.providerId}）自动接棒执行（原原因：${lastReason}）`;
             switchSlot(member, prev, peer.binding, taskKey, task, 'backup', handoffReason);
             if (member.role === 'GENERAL_LEADER') {
-              this.push(id, member.id, peer.peerId, 'QUOTA_HANDOFF', `总负责人「${member.name}」不可用（${lastReason.slice(0, 80)}），已由项目成员「${peer.peerName}」自动接棒完成：${task}`);
+              this.push(id, member.id, peer.peerId, 'QUOTA_HANDOFF', `总负责人「${member.name}」不可用（${lastReason.slice(0, 80)}），已由项目成员「${peer.peerName}」接手执行：${task}（等待结果与验收）`);
             }
             return result;
           } catch (err) {
@@ -5269,7 +5332,18 @@ export class Workflow {
           const promptText = payload + steerBlock + noticeBlock;
           if (noticeBlock && chatMsgs?.length) chatMsgs.push({role:'user',content:noticeBlock});
           const fallback = this.studio.accounts.binding(member.id);
-          const mayHandoff = Boolean(fallback && (fallback.backup || fallback.backups?.length || activeProject.autoFallbackAccounts));
+          const checkRoutes = fallback && (budget.hardLimit !== null || !!state.heldReadonlyReply);
+          const peers = checkRoutes && member.role !== 'REVIEWER' ? this.studio.members(projectId)
+            .filter(m => m.id !== member.id && m.role !== 'REVIEWER' && seatEnabled(seatState, m.id))
+            .flatMap(m => this.studio.accounts.binding(m.id)?.primary ?? []) : [];
+          const backups = fallback?.backups.filter(b => b.autoSwitchOnQuota) ?? [];
+          const automatic = !!activeProject.autoFallbackAccounts;
+          const alternates = checkRoutes ? this.studio.accounts.list().filter(a =>
+            a.status === 'connected' && a.id !== fallback.primary.accountId && a.providerId !== 'mock'
+            && (a.billingType === 'payg'
+              ? !state.untrustedTrigger && !state.disallowPayg && backups.some(b => b.accountId === a.id)
+              : automatic || backups.some(b => b.accountId === a.id) || peers.some(b => b.accountId === a.id))) : [];
+          const mayHandoff = alternates.length > 0 || !!activeBackupAccountIds[member.id];
           const firstTurn = ++modelTurn === 1;
           const directRead = firstTurn && (budget.hardLimit !== null || !!state.heldReadonlyReply) && getPolicy().level === 'read_only'
             && (taskKey === 'general:solo' || taskKey === 'general:direct_exec') && member.id === general.id
@@ -5278,20 +5352,30 @@ export class Workflow {
             && !usesNativeCli && !deltaText && !correction && !state.activeBackupAccountIds?.[member.id];
           const keyPrompt = directRead && timerSlice && promptText.startsWith(timerSlice.text, timerSlice.start)
             ? promptText.slice(0,timerSlice.start) + promptText.slice(timerSlice.start + timerSlice.text.length) : promptText;
-          const replyKey = directRead
+          const inputKey = directRead
             ? readonlyKey([projectId, id, taskKey, member, model, fallback?.primary, state.smartPlan?.picks[member.id],
               activeProject.goal, activeProject.instructions, activeProject.name, workDir, getPolicy(), budget.tier,
               state.requestedToolMode, state.checkMode, state.reviewerAtStart, state.disallowPayg, state.combinedPrompt,
               state.revision, state.appliedSteers, state.memberControls?.[member.id], trustedProtocolChannel, state.deadlineAt],
               keyPrompt, envelope) : '';
+          const replyKey = (backup: boolean, actualId: string) => backup && inputKey
+            ? readonlyKey(inputKey, '', '', {
+              model: this.studio.store.model(actualId), accounts: alternates, bindings: [...backups, ...peers], automatic,
+            }) : inputKey;
           const held = firstTurn && state.heldReadonlyReply;
           if (held && (taskKey === 'general:solo' || taskKey === 'general:direct_exec')) {
             assertNotStopped();
-            if (reusable(held,replyKey) && !hasPendingSteer() && !runSignal?.aborted) {
-              if (budget.hardLimit !== null && budget.snapshot().effectiveSpentTotal > budget.hardLimit) {
-                throw new StudioError('TOKEN_BUDGET_EXCEEDED', '已暂存只读答复，补足已结算用量后可继续验收，无需重复调用。');
+            if (reusable(held, replyKey(!!held.backup, held.modelId)) && !hasPendingSteer() && !runSignal?.aborted
+              && this.studio.store.db.prepare(`SELECT 1 FROM calls c JOIN studio_task_calls l ON c.id=l.call_id
+                JOIN studio_tasks t ON t.id=l.task_id WHERE t.run_id=? AND t.task_key=? AND c.project_id=?
+                AND c.member_id=? AND c.id=? AND c.model_id=? AND c.provider=? AND c.model=? AND c.status='SUCCEEDED'`)
+                .get(id, taskKey, projectId, member.id, held.callId, held.modelId, held.provider, held.tag)) {
+              if (budget.hardLimit !== null && budget.effectiveSpentTotal > budget.hardLimit) {
+                const shortfall = budget.effectiveSpentTotal - budget.hardLimit;
+                throw new StudioError('TOKEN_BUDGET_EXCEEDED', '已暂存只读答复，预算还差 ' + shortfall.toLocaleString('zh-CN') + ' Token。补足后可继续验收，无需重复调用。');
               }
               delete state.heldReadonlyReply;
+              (state.modelToolModes ??= {})[member.id] = { modelId: held.modelId, provider: held.provider, toolMode: 'platform' };
               this.push(id,member.id,null,'READ_REPLY_REUSED','继续验收已结算的只读答复，未再次请求模型。');
               return { answer:held.text, toolMode:'platform' as const, modelId:held.modelId, modelTag:held.tag,
                 provider:held.provider, billingType:held.billing, input:0, output:0, cached:0, costUsd:0,
@@ -5302,16 +5386,16 @@ export class Workflow {
             this.push(id,member.id,null,'READ_REPLY_EXPIRED','原答复的输入、权限或时效已变，重新核对。');
             persistProgress();
           }
-          const estIn = chatMsgs?.length ? estimateTokens(JSON.stringify(chatMsgs)) : estimateTokens(promptText);
           const snapshotAllowance = workDir && activeProject.workspaceDir && ['workspace','full_access'].includes(getPolicy().level)
             && member.role !== 'REVIEWER'
             && (mayHandoff || coldResumePending.has(member.id) || reworkTask(taskKey))
             ? Math.ceil(LIVE_WORKTREE_LIMIT * 1.15) : 0;
           const historyAllowance = coldResumePending.has(member.id) && member.role !== 'REVIEWER' ? estimateTokens(steeringContext()) + 24 : 0;
-          const recoveryAllowance = snapshotAllowance + historyAllowance;
-          const reservation = budget.reserve(estIn + recoveryAllowance, model.maxOutput);
-          const maxAllowedOutput = budget.hardLimit === null ? undefined
-            : Math.min(model.maxOutput, Math.max(120, reservation.amount - estIn - recoveryAllowance));
+          const { reservation, maxAllowedOutput, estIn } = budget.reserveCall({
+            model, member, project: activeProject, prompt: promptText, chatMessages: chatMsgs,
+            recoveryAllowance: snapshotAllowance + historyAllowance, trustedProtocol: trustedProtocolChannel,
+            mayHandoff, mayUseDeepseek: model.provider === 'deepseek-api' || alternates.some(a => a.providerId === 'deepseek-api'),
+          });
           if (steer) claimedSteerId = steer.id;
           try {
             let settled: ReturnType<RunTokenBudget['settle']> | undefined;
@@ -5335,19 +5419,18 @@ export class Workflow {
                 budgetError = error;
                 // onMetered runs inside the call settlement transaction. A crash after
                 // COMMIT must not leave a paid response without its checkpoint.
-                if (directRead && replyKey && !reply.backupAccount && !hasPendingSteer() && !runSignal?.aborted
+                const key = replyKey(reply.backupAccount, reply.modelId);
+                if (key && !hasPendingSteer() && !runSignal?.aborted
                   && !stopControl?.requested && getPolicy().level === 'read_only'
-                  && (reply.toolMode ?? 'platform') === 'platform' && !reply.sessionId && !reply.toolCallIds?.length
-                  && !reply.assistantMessage?.tool_calls && !reply.assistantMessage?.function_call
-                  && !state.activeBackupAccountIds?.[member.id] && isPlainReply(reply.answer)
+                  && !state.activeBackupAccountIds?.[member.id] && isPlainReply(reply.answer, reply)
                   && !hasMalformedStudioDirectives(reply.answer) && parseFileDirectives(reply.answer).length === 0) {
-                  state.heldReadonlyReply = { key:replyKey, text:reply.answer, at:Date.now(), modelId:reply.modelId, provider:reply.provider,
+                  state.heldReadonlyReply = { key, backup:reply.backupAccount, text:reply.answer, at:Date.now(), modelId:reply.modelId, provider:reply.provider,
                     tag:reply.modelTag, callId:reply.callId, billing:reply.billingType };
                 }
                 if (!alreadyWarned) this.push(id, null, null, 'BUDGET_WARNING', error.message);
               }
               persistProgress();
-            }, trustedProtocolChannel ? { ...askOpts, trustedProtocol: trustedProtocolChannel } : askOpts,
+            }, { ...askOpts, trustedProtocol: trustedProtocolChannel, platformFileReply: allowTools && !!workDir && (getPolicy().level === 'workspace' || getPolicy().level === 'full_access') },
             deltaText ? deltaText + steerBlock + noticeBlock : undefined, toolModeOverride, chatMsgs);
             if (notices?.length && seatState[member.id]?.notices) {
               seatState[member.id].notices!.splice(0, notices.length);
@@ -5734,10 +5817,10 @@ export class Workflow {
               if (mayCheckDirectWrite()) {
                 const task = directWriteTask();
                 const plain = stripFileDirectives(result.answer);
-                if (needsDirectWrite(task, plain)) {
+                if (state.iterationBindings || needsDirectWrite(task, plain)) {
                   await finishSegment();
                   await settleIsolatedTree();
-                  if (!stepHadDiskChanges && !verifiedDirectNoop(task, plain, directReadPaths)) {
+                  if (!stepHadDiskChanges && (state.iterationBindings || !verifiedDirectNoop(task, plain, directReadPaths))) {
                     if (directWriteReminders < 2 && toolRound < MAX_TOOL_ROUNDS - 1) {
                       directWriteReminders++;
                       this.push(id, member.id, null, directWriteReminders === 1 ? 'PLATFORM_WRITE_REMINDER' : 'PLATFORM_WRITE_RETRY',
@@ -5750,7 +5833,7 @@ export class Workflow {
                         + '如需查看当前内容，下一条回复只输出：<<<STUDIO_READ path="文件路径" startLine="1" endLine="200">>>\n'
                         + '内容已知时，直接输出：<<<STUDIO_WRITE path="文件路径">>>\n完整文件内容\n<<<END_STUDIO_WRITE>>>\n'
                         + '局部修改：<<<STUDIO_EDIT path="文件路径">>>\n<<<FIND>>>\n旧片段\n<<<REPLACE>>>\n新片段\n<<<END_STUDIO_EDIT>>>\n'
-                        + '收到 APPLIED 后可用 <<<STUDIO_CMD command="命令">>> 验证。确实已满足要求时，先读取目标文件，再说明核实依据和为何无需修改。'
+                        + (state.iterationBindings ? '自迭代应使用文件标签写入应用和测试，平台会自动验收，不要请求命令。' : '收到 APPLIED 后可用 <<<STUDIO_CMD command="命令">>> 验证。确实已满足要求时，先读取目标文件，再说明核实依据和为何无需修改。')
                         : `\n\n[最后一次 MESH 写入提醒]\n你已读取目标但仍没有落盘。现在只完成写入，不要再解释、规划或总结。把完整的目标文件内容放在 <<<STUDIO_WRITE path="${ownedNow[0] || '目标文件'}">>> 与 <<<END_STUDIO_WRITE>>> 之间；如需局部修改，使用 <<<STUDIO_EDIT>>>。收到 MESH 的实际应用结果后再报告。`;
                       await startSegment();
                       const reminderPersistent = Boolean(deliveredSessionId && result.sessionId === deliveredSessionId
@@ -5922,6 +6005,15 @@ export class Workflow {
                 perDirectiveOutputs[dIdx] = slice.length ? slice.join('\n\n') : (fallback ?? 'OK');
               };
               assertNotStopped();
+              if (state.iterationBindings && (op.kind === 'CMD' || op.kind === 'BROWSER' || op.kind === 'DELETE'
+                || ((op.kind === 'WRITE' || op.kind === 'EDIT') && !iterationPathAllowed(op.path)))) {
+                const why = '自迭代仅允许指定范围的应用修改及追加测试，验证命令由平台执行。';
+                this.push(id, member.id, null, 'POLICY_DENIED', why);
+                fetchedBlocks.push('=== ITERATION ACTION DENIED ===\n' + why);
+                hadWriteFailure = true;
+                failedNotes.push(why);
+                continue;
+              }
               if (op.kind === 'EVIDENCE_READ') {
                 ranInspectOrCmd = true;
                 const row = this.evidence.byCode(projectId, id, op.code);
@@ -6486,9 +6578,9 @@ export class Workflow {
             const curRoundEntries: Array<[string, string]> = [];
             for (let fIdx = 0; fIdx < fallbackIncluded.length; fIdx++) {
               const fb = fallbackIncluded[fIdx];
-              const evCode = blockEvidenceCodes.get(fIdx) ?? (fb.match(/^=== EVIDENCE (#E[1-9]\d*)/)?.[1] ?? null);
-              const hdr = fb.split('\n', 1)[0].slice(0, 120);
-              const k = evCode ? ('ev:' + evCode) : hdr;
+              // Evidence has its own archive. Carrying the full text defeats compression.
+              if (fb.startsWith('=== EVIDENCE ')) continue;
+              const k = fb.split('\n', 1)[0].slice(0, 120);
               curRoundKeys.add(k);
               curRoundEntries.push([k, fb]);
             }
@@ -6633,9 +6725,10 @@ export class Workflow {
         assertNotStopped();
         const plainAnswer = stripFileDirectives(result.answer);
         const writeTask = mayCheckDirectWrite() ? directWriteTask() : '';
-        const noWrite = !stepHadDiskChanges && needsDirectWrite(writeTask, plainAnswer);
-        if (noWrite && !verifiedDirectNoop(writeTask, plainAnswer, directReadPaths)) {
-          const reason = '本任务要求修改文件，但工作区没有实际变更，也没有已核实的无需修改依据。任务已暂停，未提交审查。';
+        const unverifiedClaim = !!writeTask && claimsFileEdit(plainAnswer);
+        const noWrite = !stepHadDiskChanges && (unverifiedClaim || Boolean(state.iterationBindings && mayCheckDirectWrite()) || needsDirectWrite(writeTask, plainAnswer));
+        if (noWrite && (unverifiedClaim || state.iterationBindings || !verifiedDirectNoop(writeTask, plainAnswer, directReadPaths))) {
+          const reason = unverifiedClaim ? 'AI 声称已改文件，但工作区没有实际变更。任务已暂停，未提交审查。' : '本任务要求修改文件，但工作区没有实际变更，也没有已核实的无需修改依据。任务已暂停，未提交审查。';
           this.push(id, member.id, null, 'TASK_BLOCKED', '[' + tracked.taskCode + '] ' + reason);
           throw new StudioError('DIRECT_NO_FILE_CHANGES', reason);
         }
@@ -8127,6 +8220,9 @@ export class Workflow {
     const selfCheck = state.checkMode === 'self';
     const checker = selfCheck ? general : reviewer;
     const checkMethod = selfCheck ? 'self' : 'independent';
+    const localDelivery = Boolean(writeProject && !teamPaths && !state.usedOnlyMock);
+    const deliveryBlocked = (evidence: DeliverableTestEvidence) =>
+      evidence.failed || evidence.gateBlocked || (localDelivery && evidence.status !== 'passed');
     const reviewTaskKey = (key: string, round: number) => selfCheck ? 'general:self_check:' + round : key;
     // Phase 4: Independent Review (with built-in platform self-verification: static checks + real test gate + backend evidence)
     const runSelfVerification = async (versionPaths: string[], commitHash: string | null = null, snapshotTree?: string) => {
@@ -8152,19 +8248,36 @@ export class Workflow {
       if (!workDir || state.usedOnlyMock || (policy.level !== 'workspace' && policy.level !== 'full_access')) {
         return emptyResult;
       }
-      const changedPaths = new Set(versionPaths);
-      const fcRows = this.studio.store.db.prepare('SELECT rel_path FROM studio_file_changes WHERE project_id=? AND run_id=? AND reverted=0')
-        .all(projectId, id) as Array<{ rel_path?: string }>;
-      for (const r of fcRows) if (typeof r.rel_path === 'string' && r.rel_path) changedPaths.add(r.rel_path);
-      for (const snap of this.snapshots.list(projectId, id)) {
-        if (snap.reverted) continue;
-        for (const f of snap.changedFiles ?? []) if (f.path && f.action !== 'DELETE') changedPaths.add(f.path);
-      }
-      const verifyNoop = !changedPaths.size && Boolean(state.directNoopTargets?.length);
-      const requestedTests = writeProject && !directReadOnlyRequested(prompt)
-        && /(?:运行|执行|跑|通过|补齐|补充)(?:全部|全量|自动化|回归|单元|离线|相关|所有|一遍|一下|的|\s)*测试|\b(?:run|pass) (?:the |all |unit |regression )*tests?\b|node --test|npm test/i.test(prompt);
-      const godotProject = readGodotProject(workDir);
+      const changedPaths = new Set(versionPaths.map(normalizeRelPath));
       const proofPrompt = [prompt, ...(state.appliedSteers ?? []).map(step => step.text)].join('\n');
+      const task = state.appliedSteers?.findLast(step => directReadOnlyRequested(step.text) || directWriteRequested(step.text))?.text ?? prompt;
+      const requiresEdit = writeProject && (directWriteRequested(task) || Boolean(state.directNoopTargets?.length) && !directReadOnlyRequested(task));
+      const missing = requiresEdit ? explicitEditTargets(task).filter(path => !changedPaths.has(path)) : [];
+      let noopTargets: string[] = [];
+      if (!changedPaths.size && requiresEdit && directTargets(task).length) {
+        // A delegated no-op needs the same current-run file reads and independent coverage as a direct one.
+        const root = realpathSync(workDir);
+        const reads = this.evidence.list(projectId, id, -1).filter(row => row.kind === 'file_read' && evidenceAllowed(row, root, false));
+        const inspected = new Set(reads.map(row => normalizeRelPath(relative(root, row.access_target!))));
+        const answers = [candidate, ...Object.values(state.areas).flatMap(area => Object.values(area.workerResults).map(result => result.answer))];
+        if (answers.some(answer => verifiedDirectNoop(task, answer, inspected))) noopTargets = directTargets(task);
+      }
+      const verifyNoop = noopTargets.length > 0;
+      const empty = !stripFileDirectives(candidate).trim() || /^\s*<+(?:STUDIO_|tool_call\b|function_call\b|[｜|]{2}DSML)/iu.test(candidate);
+      const iterationIncomplete = state.iterationBindings && (!changedPaths.has('test/studio.test.ts')
+        || ![...changedPaths].some(path => !path.startsWith('test/') && iterationPathAllowed(path)));
+      const reason = iterationIncomplete ? '自迭代必须同时包含应用文件的真实改动和 test/studio.test.ts 的回归测试。'
+        : empty ? '交付回复为空或仅含未执行的工具请求。'
+        : requiresEdit && !verifyNoop && (!changedPaths.size || missing.length)
+          ? '任务要求修改文件，但交付快照没有实际变更' + (missing.length ? '：' + missing.join('、') : '') + '。' : '';
+      if (reason) {
+        this.push(id, null, (checker ?? general).id, 'SELF_VERIFY_RESULT', reason);
+        return { ...emptyResult, failed: true, gateBlocked: true, status: 'failed' as const, gateReason: reason, report: reason, summary: reason };
+      }
+      const requestedTests = writeProject && !directReadOnlyRequested(task)
+        && (/(?:运行|执行|跑|通过|补齐|补充)(?:全部|全量|自动化|回归|单元|离线|相关|所有|一遍|一下|的|\s)*测试|\b(?:run|pass) (?:the |all |unit |regression )*tests?\b|node --test|npm test/i.test(proofPrompt)
+          || (changedPaths.size > 0 && /测试(?:全部|均|已|全部已)?通过|\b(?:all )?tests? (?:have )?passed\b/i.test(candidate)));
+      const godotProject = readGodotProject(workDir);
       const shot = godotProject && writeProject && !directReadOnlyRequested(prompt) ? screenshotScope(proofPrompt) : 'none';
       const nativeTests = Boolean(godotProject && writeProject && !directReadOnlyRequested(prompt)
         && /(?:跑|做|执行|运行|通过|验证)(?:一次|一遍|全部|原生|全量|自动化|本地|\s|godot|headless)*回归|headless\s+(?:回归|测试)|regression tests?/i.test(proofPrompt)
@@ -8391,12 +8504,12 @@ export class Workflow {
       const testsRequired = nativeTests || requestedTests || verifyNoop || [...changedPaths].some(path => CODE_FILE.test(path));
       let testsMissing = false;
       let testNote = '';
-      const testTimeoutMs = this.selfVerifyTimeoutMs ?? 600_000;
+      const testTimeoutMs = this.selfVerifyTimeoutMs ?? (state.iterationBindings ? 1_800_000 : 600_000);
       const testPaths = discoverTestPaths(workDir);
       const testLabel = testPaths.join(' ');
       if (testPaths.length) {
         const verifiedTree = snapshotTree ?? (await captureGitTree(workDir).catch(() => null) ?? undefined);
-        const workspaceFingerprint = verifiedTree ? approvalDirectoryFingerprint(workDir) : null;
+        const workspaceFingerprint = approvalDirectoryFingerprint(workDir);
         const reusable = !verifyNoop && verifiedTree && workspaceFingerprint
           ? [...(state.verifiedSnapshots ?? [])].reverse().find(entry =>
               entry.proofVersion === 3 && entry.treeHash === verifiedTree
@@ -8421,6 +8534,9 @@ export class Workflow {
             ? ['--test', '--experimental-test-coverage', '--test-reporter=tap', '--test-reporter-destination=stdout',
               '--test-reporter=lcov', '--test-reporter-destination=stdout', ...testPaths]
             : ['--test', ...testPaths];
+          // MESH's own suite has a trusted parallel runner. Use it only for an exact copy of our verifier.
+          const fast = state.iterationBindings && !verifyNoop && trustedTestInvocation('node test/verify-all.mjs --fast', workDir, testPaths);
+          if (fast) testArgs.splice(0, testArgs.length, ...fast.args, '--studio-shards', '3');
           const res = await execNode(testArgs, testTimeoutMs);
           if (checks.length === 80) { checks.pop(); truncated = true; }
           retainCheck('node ' + testArgs.join(' '), res.code, res.out, { status: res.status, durationMs: res.durationMs, timedOut: res.timedOut });
@@ -8443,7 +8559,7 @@ export class Workflow {
                 const path = record.match(/^SF:(.+)$/m)?.[1];
                 if (path && /^LH:[1-9]\d*$/m.test(record)) covered.add(normalizeRelPath(path));
               }
-              const targets = state.directNoopTargets!.filter(path => !TEST_FILE.test(path));
+              const targets = noopTargets.filter(path => !TEST_FILE.test(path));
               const uncovered = targets.filter(path => !covered.has(path));
               if (!targets.length || uncovered.length) {
                 hasHardFailure = true;
@@ -8460,7 +8576,7 @@ export class Workflow {
                     proofVersion: 3 as const,
                     workspaceFingerprint,
                     treeHash: verifiedTree,
-                    command: 'node --test ' + testPaths.join(' '),
+                    command: 'node ' + testArgs.join(' '),
                     testPaths: normalizeTestPathList(testPaths),
                     exitCode: 0,
                     timedOut: false,
@@ -8474,6 +8590,11 @@ export class Workflow {
               }
             }
           }
+        }
+        if (!snapshotTree && (verifiedTree && await captureGitTree(workDir).catch(() => null) !== verifiedTree
+          || workspaceFingerprint && approvalDirectoryFingerprint(workDir) !== workspaceFingerprint)) {
+          hasHardFailure = true;
+          issues.push('测试执行前后工作区内容变化，现有证据无法证明交付文件已经测试。');
         }
       } else {
         testsMissing = true;
@@ -8565,7 +8686,10 @@ export class Workflow {
         try {
           const changes = await this.captureDeliverableChanges(projectId, id, workDir, previous);
           const { commitHash, changedFiles, diffText, diffTruncated, ...snapshotMeta } = changes;
-          const { godotMissing, ...selfVerify } = await runSelfVerification(changedFiles.map(file => file.path), commitHash, snapshotMeta.snapshotTree);
+          // Version diffs are incremental. Verify the net delivery from the run baseline even on a text-only revision.
+          const delivery = previous && localDelivery
+            ? await this.captureDeliverableChanges(projectId, id, workDir) : changes;
+          const { godotMissing, ...selfVerify } = await runSelfVerification(delivery.changedFiles.map(file => file.path), commitHash, snapshotMeta.snapshotTree);
           // No Godot on this computer: rework cannot produce the missing check, so pause before a version is recorded.
           // Resuming after installing Godot (or setting MESH_GODOT_BIN) runs the checks again.
           if (godotMissing && !state.usedOnlyMock) {
@@ -8590,23 +8714,19 @@ export class Workflow {
             id: row.id, command: row.command.slice(0, 1000), exitCode: row.exit_code, summary: row.summary.slice(0, 500),
             output: row.output + (row.truncated ? DELIVERABLE_TRUNCATION : ''), durationMs: row.duration_ms, createdAt: row.created_at,
           }));
-          if (writeProject && !teamPaths && !state.usedOnlyMock && !selfVerify.failed) {
-            const missingChange = !changedFiles.length && !previous && !state.directNoopTargets?.length
-              && !activeAssignments.length && directWriteRequested(prompt);
+          if (localDelivery && !selfVerify.failed) {
             const failedTest = commandLogs.slice().reverse().find(log =>
               /(?:^|\s)(?:node(?:\.exe)?\s+--test|npm (?:run )?test|pytest|go test|cargo test|python -m pytest)\b/i.test(log.command));
-            const reportedFailure = (changedFiles.length || directWriteRequested(prompt))
+            const reportedFailure = (delivery.changedFiles.length || directWriteRequested(prompt))
               && /(?:^|[。；，：\n]|\s)(?:测试(?:仍然|仍|未能)?失败|测试(?:未通过|超时)|(?:the )?tests? (?:still )?failed)(?:[。，,：:；;.!\n]|$)/im.test(candidate)
               && !/(?:重新|再次|最终|现已|已修复).{0,32}(?:通过|成功)|(?:re-?ran|now).{0,32}pass/i.test(candidate);
             const reason = reportedFailure ? '交付报告明确指出测试未通过，请修复并重新验证。'
-              : missingChange ? '任务要求修改文件，但交付快照没有实际变更。'
               : failedTest && failedTest.exitCode !== 0 && !selfVerify.checks.some(check => /node --test/.test(check.command) && check.exitCode === 0)
                 ? '测试命令未通过：' + failedTest.command
                 : '';
             if (reason) {
               Object.assign(selfVerify, { failed: true, gateBlocked: true, status: 'failed', gateReason: reason,
                 summary: reason, report: reason + '\n' + selfVerify.report });
-              this.push(id, null, general.id, 'TASK_BLOCKED', reason);
             }
           }
           const commandSummary = !selfVerify.summary && commandLogs.length
@@ -8621,8 +8741,7 @@ export class Workflow {
           activeHandle?.checkDeadline?.();
           if (stopControl?.requested) throw new DispatchStopped();
           version = store.atomic(() => {
-            const blockedNoop = state.directNoopTargets?.length && !changedFiles.length && selfVerify.failed;
-            const submit = blockedNoop
+            const submit = deliveryBlocked(testEvidence)
               ? this.push(id, general.id, null, 'TASK_BLOCKED', selfVerify.summary)
               : !checker ? this.push(id, general.id, null, 'DELIVERY_CHECK', selfVerify.summary)
               : this.push(id, general.id, checker.id, selfCheck ? 'SELF_CHECK_SUBMIT' : 'SUBMIT', candidate);
@@ -8647,11 +8766,11 @@ export class Workflow {
         delete state.crossFamilyChallenge;
         challenge = await crossFamilyChallenge();
       }
-      if (writeProject && !teamPaths && !state.usedOnlyMock) {
+      if (localDelivery) {
         const prior = this.studio.store.deliverables(projectId, id)[0];
         const version = await captureVersion(prior ? prior.reworkRound + 1 : 0);
         const evidence = version.testEvidence;
-        if (evidence.failed) {
+        if (deliveryBlocked(evidence)) {
           throw new PauseStop({
             member: general, task: '平台交付检查', pauseKind: 'BLOCKER',
             reason: (evidence.gateReason ?? evidence.summary) + '。改动已保留在工作区，本轮未标记完成。',
@@ -8669,13 +8788,16 @@ export class Workflow {
       if (version.approvalMeta.review) return version.approvalMeta.review;
       const selfVerify = version.testEvidence;
       // Boss 送审前硬门禁：自检失败或测试超时直接拦截驱动返工，避免浪费一次独立审查员调用
-      if (!state.usedOnlyMock && selfVerify.failed) {
+      if (!state.usedOnlyMock && deliveryBlocked(selfVerify)) {
         const statusTag = selfVerify.status === 'timed_out'
           ? '测试超时'
           : selfVerify.status === 'pending_verification'
             ? '待验证'
             : '断言/静态检查失败';
-        const gateNotes = selfCheck
+        // Missing assignments have already exhausted their one permitted handoff.
+        // A review retry must not silently schedule the same failed chain again.
+        const retry = state.missing.length === 0;
+        const gateNotes = !retry ? '交接后仍有任务未完成，已停止自动返工：' + state.missing.join('、') + '\n' + selfVerify.report.slice(0,1600) : selfCheck
           ? `【平台验证拦截 · ${statusTag}】交付 v${version.versionNo}，提交 ${version.commitHash ?? '—'}，已跳过同一 AI 自检并进入返工：\n${selfVerify.report.slice(0, 1600)}`
           : `【送审硬门禁拦截 · ${statusTag}】未满足送审前置条件（交付 v${version.versionNo}，提交 ${version.commitHash ?? '—'}），已跳过独立审查员并直接驱动返工：\n${selfVerify.report.slice(0, 1600)}`;
         store.reviewDeliverable(version, {
@@ -8683,10 +8805,10 @@ export class Workflow {
           method: checkMethod,
           decision: 'REJECT',
           notes: gateNotes,
-          canRevise: true,
+          canRevise: retry,
           reviewedAt: new Date().toISOString(),
         });
-        return { decision: 'REJECT' as const, notes: gateNotes, canRevise: true };
+        return { decision: 'REJECT' as const, notes: gateNotes, canRevise: retry };
       }
       const challenge = selfCheck ? '' : round === 0 ? await crossFamilyChallenge() : state.crossFamilyChallenge;
       const evidence = buildBackendEvidence();
@@ -8754,7 +8876,7 @@ export class Workflow {
           }
         } catch {}
       }
-      if (selfVerify.failed && decision === 'APPROVE') {
+      if (deliveryBlocked(selfVerify) && decision === 'APPROVE') {
         decision = 'REJECT';
         canRevise = true;
         notes = `${selfVerify.summary}，平台自检门禁已自动驳回并驱动返工：\n${selfVerify.report.slice(0, 1200)}\n\n审查员附注：${notes}`;
@@ -9013,6 +9135,18 @@ export class Workflow {
       state.reworkRound = correction.round;
       delete state.steerReview;
       persistProgress();
+    }
+    // A resumed checkpoint can already contain a verdict. Bind it to the latest saved, verified candidate.
+    if (localDelivery) {
+      const latest = this.studio.store.deliverables(projectId, id)[0];
+      const version = latest && this.studio.store.deliverable(projectId, id, { versionNo: latest.versionNo });
+      if (decision === 'APPROVE' && (!version || version.reviewStatus !== 'approved' || deliveryBlocked(version.testEvidence)
+        || version.approvalMeta.candidateHash !== createHash('sha256').update(candidate).digest('hex'))) {
+        decision = 'REJECT';
+        candidate = notes = '未找到与当前成果一致且已通过平台验证和审查的交付版本。';
+      } else if (version && deliveryBlocked(version.testEvidence)) {
+        candidate = '本次交付未通过平台检查。' + (version.testEvidence.gateReason || version.testEvidence.summary);
+      }
     }
     finishRun(decision === 'APPROVE' ? 'APPROVED' : 'REJECTED', candidate, { reviewerId: checker.id, notes });
   }

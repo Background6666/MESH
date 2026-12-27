@@ -59,6 +59,8 @@ export type ExecutionMode = 'auto' | 'fast_direct' | 'team' | 'smart';
 export type CheckMode = 'project' | 'self' | 'independent';
 
 export type RunOptions = {
+  /** Only the desktop iteration coordinator sets this. Never taken from a dispatch request. */
+  iterationBindings?: Record<string, AccountBinding>;
   /** Internal runner entry only. The public desktop API does not deserialize this. */
   teamFileScope?: { taskId: string; paths: string[] };
   sessionTargetMemberId?: string;
@@ -204,6 +206,7 @@ export type ModelExecution = {
   resumeFallbackPrompt?: string;
   previousSessionUsage?: SessionCumulativeUsage | null;
   trustedProtocol?: string;
+  platformFileReply?: boolean;
   chatMessages?: Array<Record<string, unknown>>;
 };
 export type AccountBinding = { providerId: Provider; accountId: string; modelId: string; effort: string };

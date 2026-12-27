@@ -46,7 +46,9 @@ import { compatiblePresets } from './api-presets.ts';
 import { AgentChecks, agentAdapters, agentProbeNotice, harnessProbeNotice, loadAgentAdapterConfig, localAgentGate, probeSpendsQuota, unregisterConfigAdapters } from './agent-check.ts';
 import type { AgentCheckDeps } from './agent-check.ts';
 import { agentSandboxDistro } from './agent-sandbox-config.ts';
-import { SelfUpdate } from './self-update.ts';
+import { SelfUpdate, findInstall } from './self-update.ts';
+import { localDirectorChat, directorCatalog } from './local-director.ts';
+import { SelfIteration } from './self-iteration.ts';
 import { Reminders } from './reminders.ts';
 import { HARNESS_SPECS, HarnessRuntime } from './agent-harness.ts';
 import { setAcpHarnessRoute, setNativeHarnessRoute } from './harness-route.ts';
@@ -145,9 +147,12 @@ async function refreshHarnessStates(force = false) {
 }
 
 const publicDir = fileURLToPath(new URL('../web/', import.meta.url));
-const stateDir = process.env.AI_STUDIO_HOME || fileURLToPath(new URL('../../../data/', import.meta.url));
-const port = Number(process.env.AI_STUDIO_PORT || 41842);
-const mobilePort = Number(process.env.AI_STUDIO_MOBILE_PORT || 41843);
+// Uninstalled development trees must never default to the live database or listeners.
+const installedLayout = findInstall(fileURLToPath(new URL('.', import.meta.url)));
+const installed = typeof installedLayout !== 'string';
+const stateDir = process.env.AI_STUDIO_HOME || (installed ? installedLayout.dataDir : join(homedir(), '.mesh-dev', 'data'));
+const port = Number(process.env.AI_STUDIO_PORT || (installed ? 41842 : 42842));
+const mobilePort = Number(process.env.AI_STUDIO_MOBILE_PORT || (installed ? 41843 : 42843));
 const origin = `http://127.0.0.1:${port}`;
 const ollamaPort = 11434;
 const catalog = [
@@ -169,6 +174,7 @@ let browserAgent: BrowserAgent;
 let meshCore: MeshCore;
 let agentChecks: AgentChecks;
 let selfUpdate: SelfUpdate;
+let iteration: SelfIteration;
 let reminders: Reminders;
 let mobile: MobileBridge;
 let blockerHub: BlockerHub;
@@ -930,12 +936,41 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
     const needsSession = !local && isApi && !publicApi;
     const session = needsSession ? (remoteSession ?? mobile.authenticate(req, req.method !== 'POST')) : undefined;
     if (needsSession && !session) return json(res, { error: '请先配对手机端。' }, 401);
+    if (!local && req.method !== 'GET') {
+      const task = iteration.status();
+      if (task?.active && task.projectId && (path.startsWith('/api/projects/' + task.projectId + '/') || path === '/api/projects/' + task.projectId)) {
+        return json(res, {error:'请在桌面端管理本轮自迭代。', code:'DESKTOP_ONLY'}, 403);
+      }
+    }
     if (!local && mobileAdminPaths.has(path)) return json(res, { error: '请在桌面端管理手机共享。' }, 403);
+    if (path === '/api/local-director/models' || path === '/api/local-director/chat') {
+      if (!local) return json(res, { error: '请在电脑上的 MESH 中使用本地总监。', code: 'DESKTOP_ONLY' }, 403);
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      res.once('close', cancel);
+      try {
+        if (req.method === 'GET' && path === '/api/local-director/models') {
+          return json(res, await directorCatalog(installed ? installedLayout.root : undefined, Number(url.searchParams.get('port') ?? ollamaPort), controller.signal));
+        }
+        if (req.method === 'POST' && path === '/api/local-director/chat') {
+          return json(res, await localDirectorChat(await body(req), controller.signal));
+        }
+        return json(res, { error: '请求方法无效。', code: 'BAD_REQUEST' }, 405);
+      } finally {
+        res.off('close', cancel);
+      }
+    }
     if (path === '/api/self-update' || path.startsWith('/api/self-update/')) {
       if (!local) return json(res, { error: '请在电脑上的 MESH 中更新。', code: 'DESKTOP_ONLY' }, 403);
-      if (req.method === 'GET' && path === '/api/self-update') return json(res, { ...selfUpdate.availability(), status: selfUpdate.status() });
+      if (req.method === 'GET' && path === '/api/self-update') return json(res, { ...selfUpdate.availability(), status: selfUpdate.status(), iteration: iteration.status(), history: iteration.history() });
+      if (req.method === 'POST' && path === '/api/self-update/iterate') return json(res, iteration.start(await body(req)), 202);
+      if (req.method === 'POST' && path === '/api/self-update/cancel-iteration') return json(res, iteration.cancel((await body(req)).id));
       if (req.method === 'POST' && path === '/api/self-update/check') return json(res, await selfUpdate.check((await body(req)).source));
-      if (req.method === 'POST' && path === '/api/self-update/start') return json(res, await selfUpdate.start((await body(req)).source));
+      if (req.method === 'POST' && path === '/api/self-update/start') {
+        const input = await body(req);
+        if (iteration.status()?.active || workflow.hasRunningWork()) throw new StudioError('BUSY', '请等待自迭代或工作任务结束。');
+        return json(res, await selfUpdate.start(input.source));
+      }
       return json(res, { error: '未知的更新请求。' }, 404);
     }
     // Desktop and a paired phone share one reminder list.
@@ -1133,7 +1168,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
       if (path === '/api/ui') return json(res, projectUi.snapshot());
       if (path === '/api/google-avatar/status') return json(res, googleAvatarStatus(url.searchParams.get('attempt') ?? ''));
       if (path === '/api/health') {
-        return json(res, { ok: true, version: platformVersion(), port: onMobileListener ? mobilePort : port });
+        return json(res, { ok: true, version: platformVersion(), port: onMobileListener ? mobilePort : port,
+          ...(local && process.env.MESH_UPDATE_ID ? {processId: process.pid, updateId: process.env.MESH_UPDATE_ID} : {}) });
       }
       if (path === '/api/mcp/config') {
         if (!local) return json(res, { error: '请在桌面端查看 MCP 跨工具接入配置。', code: 'DESKTOP_ONLY' }, 403);
@@ -1985,6 +2021,7 @@ export function startDesktop(options: {
         studio.agentGate = localAgentGate(agentChecks);
         reminders = new Reminders(studio.store.db);
         const stopServices = () => {
+          iteration?.close();
           setNativeHarnessRoute(null);
           setAcpHarnessRoute(null);
           harnessRuntime = null;
@@ -2013,6 +2050,8 @@ export function startDesktop(options: {
             setTimeout(() => app.closeAllConnections(), 300).unref();
           },
         });
+        iteration = new SelfIteration(studio, workflow, selfUpdate);
+        workflow.updateInProgress = () => selfUpdate.switching;
         if (!options.agentCheckDeps) void enableHarnessRoute().catch(() => { setNativeHarnessRoute(null); setAcpHarnessRoute(null); });
         mobile = new MobileBridge(studio.store.db, (req, res) => { void handleRequest(req, res, true); }, mobilePort);
         mobileLink = new MobileLink(studio.store.db, (req, res, session) => { void handleRequest(req, res, true, session); },

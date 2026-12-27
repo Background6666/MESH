@@ -117,6 +117,9 @@ test('multi-account team automatically fails over GENERAL_LEADER quota exhaustio
     assert.equal(done.run.state, 'COMPLETED', '多账号团队中总负责人没额度时应由队友自动接棒，不能当场停机');
     assert.ok(agyCalls >= 1, '应调用项目内可用队友的订阅账号完成任务');
     assert.equal(paygCalls, 0, '严禁自动调用按量付费 API 账号');
+    const transfer = done.snap.events.find(e => e.kind === 'QUOTA_HANDOFF' && e.text.includes('队友B'));
+    assert.doesNotMatch(transfer?.text ?? '', /接棒完成|已交付/, '接手不代表任务已完成');
+    assert.match(transfer?.text ?? '', /接手|接棒执行/);
     assert.ok(done.snap.events.some(e => e.kind === 'QUOTA_HANDOFF' && e.text.includes('队友B')), '应记录总负责人交接给队友的 QUOTA_HANDOFF 事件');
     assert.ok(done.snap.events.some(e => e.kind === 'ACCOUNT_HANDOFF' && e.text.includes('自动接棒协调')), '应记录 ACCOUNT_HANDOFF 事件');
   } finally {

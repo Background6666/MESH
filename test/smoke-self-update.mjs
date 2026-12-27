@@ -31,15 +31,19 @@ function copyBuild(target, version, breakStart = false) {
     mkdirSync(dirname(join(target, file.rel)), { recursive: true });
     copyFileSync(join(repo, file.rel), join(target, file.rel));
   }
+  const desktop = join(target, 'src', 'desktop.ts');
+  writeFileSync(desktop, readFileSync(desktop, 'utf8') +
+    "\nif (import.meta.main) (await import('node:fs')).writeFileSync(new URL('../../../desktop.pid', import.meta.url), String(process.pid));\n");
   const pkg = JSON.parse(readFileSync(join(target, 'package.json'), 'utf8'));
   writeFileSync(join(target, 'package.json'), JSON.stringify({ ...pkg, version }, null, 2));
   if (breakStart) writeFileSync(join(target, 'src', 'desktop.ts'), "throw new Error('smoke: this build cannot start');\n" + readFileSync(join(target, 'src', 'desktop.ts'), 'utf8'));
 }
 async function api(path, payload) {
   const res = await fetch(origin() + path, {
-    ...(payload === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json', origin: origin() }, body: JSON.stringify(payload) }),
-    signal: AbortSignal.timeout(20_000),
-  });
+    headers: { connection: 'close', ...(payload === undefined ? {} : { 'content-type': 'application/json', origin: origin() }) },
+    ...(payload === undefined ? {} : { method: 'POST', body: JSON.stringify(payload) }),
+    signal: AbortSignal.timeout(45_000),
+  }).catch(error => { throw new Error(path + ' ' + (error.cause?.message ?? error.message), {cause:error}); });
   const data = await res.json();
   assert.ok(res.ok, path + ' HTTP ' + res.status + ' ' + (data.error ?? ''));
   return data;
@@ -82,9 +86,10 @@ function serverPid() {
 let oldServer = null;
 try {
   port = await freePort();
-  const env = { ...process.env, AI_STUDIO_PORT: String(port), AI_STUDIO_MOBILE_PORT: String(await freePort()),
+  const env = { ...process.env, MESH_AGENT_SANDBOX: 'off', AI_STUDIO_PORT: String(port), AI_STUDIO_MOBILE_PORT: String(await freePort()),
     AI_STUDIO_SKILLS_DIR: join(root, 'skills'), MESH_AUTODETECT: '0', MESH_DISABLE_AUTOMATIONS: '1', AI_STUDIO_RELEASE: 'v9.9.1' };
-  for (const key of Object.keys(env)) if (key.startsWith('MESH_APNS_') || key.startsWith('MESH_REMOTE_RELAY_') || key === 'AI_STUDIO_HOME') delete env[key];
+  for (const key of Object.keys(env)) if (key.startsWith('MESH_APNS_') || key.startsWith('MESH_REMOTE_RELAY_')
+    || ['AI_STUDIO_HOME','AI_STUDIO_DB','MESH_UPDATE_ID','MESH_AGENT_ADAPTERS','NODE_OPTIONS'].includes(key)) delete env[key];
   copyBuild(join(root, 'releases', 'v9.9.1'), '9.9.1');
   writeFileSync(join(root, 'release.json'), JSON.stringify({ active: 'v9.9.1', previous: null, pending: null }, null, 2));
   // Observe before the next process starts: its MobileBridge also revokes sessions on startup.
@@ -99,7 +104,8 @@ try {
     });
   `);
   oldServer = spawn(process.execPath, ['--import', '../../observe-exit.mjs', join(root, 'releases', 'v9.9.1', 'src', 'desktop.ts')], {
-    cwd: join(root, 'releases', 'v9.9.1'), env, detached: true, stdio: 'ignore', windowsHide: true });
+    cwd: join(root, 'releases', 'v9.9.1'), env, detached: true, stdio: ['ignore','ignore','pipe'], windowsHide: true });
+  oldServer.stderr.on('data', chunk => process.stderr.write(chunk));
   oldServer.unref();
   await waitHealth('v9.9.1');
   const copyMs = Date.now() - started;
@@ -137,6 +143,12 @@ try {
   await waitHealth('v9.9.2', 5_000);
   const pointer = JSON.parse(readFileSync(join(root, 'release.json'), 'utf8'));
   assert.deepEqual([pointer.active, pointer.previous], ['v9.9.2', 'v9.9.1']);
+  assert.equal(pointer.meshUpdateId, first.status.id);
+  const health = await api('/api/health');
+  if (readFileSync(join(good, 'src', 'desktop.ts'), 'utf8').includes('MESH_UPDATE_ID')) {
+    assert.equal(health.processId, Number(readFileSync(join(root, 'desktop.pid'), 'utf8')));
+    assert.equal(health.updateId, first.status.id);
+  }
   assert.ok((await api('/api/state')).projects.some(entry => entry.id === project.id), 'project kept after update');
   assert.ok(existsSync(join(first.status.backupDir, 'studio.sqlite')), 'database backup written');
   const goodMs = Date.now() - t1;
@@ -163,19 +175,12 @@ try {
   if (status) console.error(JSON.stringify(status, null, 2).slice(0, 3000));
   process.exitCode = 1;
 } finally {
-  // Stop whatever MESH this test started on its port, then remove the throwaway install.
+  // Only stop a PID recorded by a child in this temporary install.
   try {
-    const res = await fetch(origin() + '/api/health', { signal: AbortSignal.timeout(2000) }).catch(() => null);
-    if (res) {
-      const { execFileSync } = await import('node:child_process');
-      const out = execFileSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8' });
-      for (const line of out.split(/\r?\n/)) {
-        const match = line.match(new RegExp('127\\.0\\.0\\.1:' + port + '\\s+\\S+\\s+LISTENING\\s+(\\d+)'));
-        if (match) try { process.kill(Number(match[1])); } catch {}
-      }
-    }
+    const pid = Number(readFileSync(join(root, 'desktop.pid'), 'utf8'));
+    if (Number.isSafeInteger(pid) && pid > 0) process.kill(pid);
   } catch {}
-  try { if (oldServer?.pid) process.kill(oldServer.pid); } catch {}
+  if (oldServer?.exitCode === null && !oldServer.signalCode) oldServer.kill();
   await new Promise(ok => setTimeout(ok, 800));
   rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
 }

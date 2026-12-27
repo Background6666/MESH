@@ -522,6 +522,7 @@ export class Studio {
       resumeFallbackPrompt?: string;
       previousSessionUsage?: SessionCumulativeUsage | null;
       trustedProtocol?: string;
+      platformFileReply?: boolean;
       chatMessages?: Array<Record<string, unknown>>;
       onCallStart?: (callId: string) => void;
       onMetered?: (reply: MeteredModelResponse) => void;
@@ -618,6 +619,7 @@ export class Studio {
     if (meta?.requireResume) execution.requireResume = true;
     if (meta?.resumeFallbackPrompt) execution.resumeFallbackPrompt = meta.resumeFallbackPrompt;
     if (meta?.previousSessionUsage) execution.previousSessionUsage = meta.previousSessionUsage;
+    if (meta?.platformFileReply) execution.platformFileReply = true;
     if (meta?.trustedProtocol) execution.trustedProtocol = meta.trustedProtocol;
     if (meta?.chatMessages) execution.chatMessages = meta.chatMessages;
     if (execution.toolMode === 'native_full' && meta?.allowHostWide !== true) {

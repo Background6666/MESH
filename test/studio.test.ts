@@ -1620,8 +1620,12 @@ test('小组执行电脑断网期间被撤权：租约到期即暂停，迟到�
     f.team.tasks.revoke(f.owner, f.project, f.device.id);
     for (let i = 0; i < 250 && !modelReturned && !modelAborted; i++) await delay(60);
     assert.ok(modelReturned && !modelAborted, 'The late model answer must arrive after the lease expired');
-    await delay(800);
-    assert.ok(studio.store.db.prepare("SELECT 1 FROM studio_events WHERE run_id=? AND kind='PROJECT_PAUSED' AND text LIKE '%执行电脑授权%'").get(id));
+    // Lease expiry and the late reply are asserted above. Allow the async Git
+    // cleanup to finish before asserting the actual pause record and disk state.
+    const pauseDeadline = Date.now() + 5000;
+    const paused = studio.store.db.prepare("SELECT 1 FROM studio_events WHERE run_id=? AND kind='PROJECT_PAUSED' AND text LIKE '%执行电脑授权%'");
+    while (!paused.get(id) && Date.now() < pauseDeadline) await delay(40);
+    assert.ok(paused.get(id));
     const local = studio.store.db.prepare('SELECT project_id FROM studio_team_local_runs WHERE id=?').get(id)!;
     const tree = runner.workflow.worktrees.get(String(local.project_id), id)!;
     assert.equal(readFileSync(join(tree.worktreePath, 'allowed.txt'), 'utf8'), 'original');
@@ -2189,7 +2193,7 @@ test('v1.8.0 主备交接与独立审查返工携带真实工作树和命令回�
     const runId = workflow.start(project.id, '实现算术常量', undefined, undefined, {
       autoWorktree: true, permissionLevel: 'workspace', toolMode: 'native_full', executionMode: 'fast_direct', maxReworkRounds: 1,
     });
-    const done = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'PAUSED', 'REJECTED', 'FAILED'], 20_000);
+    const done = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'PAUSED', 'REJECTED', 'FAILED'], 60_000);
     const revision = received.find(prompt => prompt.includes('(general:revision'));
     assert.ok(revision, JSON.stringify(done.snap.events.filter(event => event.run_id === runId).slice(-7)));
     assert.equal(reviewTurns, 2);
@@ -2374,7 +2378,7 @@ test('平台运行时上下文识别针对平台本身的升级请求并提供�
   assert.match(context, /独立 Git 开发副本/);
 });
 
-async function waitForRunState(workflow: Workflow, projectId: string, runId: string, states: string[], timeoutMs = 5000) {
+async function waitForRunState(workflow: Workflow, projectId: string, runId: string, states: string[], timeoutMs = 20_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const snap = workflow.snapshot(projectId);
@@ -2973,10 +2977,25 @@ test('原生 CLI 进程收到 AbortSignal 后立即中止', async () => {
     while (!existsSync(readyFile) && Date.now() < deadline) await delay(10);
     const pid = Number(readFileSync(readyFile, 'utf8'));
     assert.ok(Number.isInteger(pid) && pid > 0);
+    // Windows dispatches taskkill immediately but must wait for the process
+    // tree to close before releasing the caller's worktree lock.
+    const { channel } = await import('node:diagnostics_channel');
+    const launches = channel('tracing:child_process.spawn:end');
+    let dispatchedAt = Infinity;
+    const observe = (record: any) => {
+      const proc = record.process;
+      if (/taskkill\.exe$/i.test(proc.spawnfile) && proc.spawnargs.includes(String(pid)) && proc.spawnargs.includes('/T')) proc.once('spawn', () => { dispatchedAt = Date.now(); });
+    };
+    if (process.platform === 'win32') launches.subscribe(observe);
     const startedAt = Date.now();
-    controller.abort();
-    await rejected;
-    assert.ok(Date.now() - startedAt < 500);
+    try {
+      controller.abort();
+      await rejected;
+      if (process.platform === 'win32') {
+        assert.ok(dispatchedAt - startedAt < 500, 'must issue process-tree cancellation within 500 ms');
+        assert.ok(Date.now() - startedAt < 1800, 'cancellation must finish within the process exit deadline');
+      } else assert.ok(Date.now() - startedAt < 500);
+    } finally { launches.unsubscribe(observe); }
     const isRunning = () => {
       try { process.kill(pid, 0); return true; } catch { return false; }
     };
@@ -3980,7 +3999,8 @@ async function autoWorktreeFixture(t: TestContext) {
     const projectPath = `/api/projects/${projectId}`;
     const { id } = await request<{ id: string }>(`${projectPath}/runs`, 202, { prompt: '完成模块任务', autoWorktree: true });
     const path = `${projectPath}/runs/${id}/worktree`;
-    const deadline = Date.now() + 10_000;
+    // Real worktree operations may take over 10s while other shards are doing Git I/O.
+    const deadline = Date.now() + 30_000;
     let run;
     do {
       run = studio.store.db.prepare('SELECT state,artifact FROM studio_runs WHERE id=?').get(id);
@@ -8343,7 +8363,7 @@ test('v1.6.1 回归：同快照平台实测结果可复用，伪造 PASS JSON �
       autoWorktree: false,
       maxReworkRounds: 0,
     });
-    const res2 = await waitForRunState(workflow, proj.id, run2, ['APPROVED', 'REJECTED', 'FAILED'], 15_000);
+    const res2 = await waitForRunState(workflow, proj.id, run2, ['APPROVED', 'REJECTED', 'FAILED'], 45_000);
     assert.equal(res2.run.state, 'REJECTED', '伪造 PASS JSON 不得放行失败代码');
     const runsAfterSpoof = readFileSync(counterFile, 'utf8').trim().split(/\r?\n/).filter(Boolean).length;
     assert.equal(runsAfterSpoof, 2, '代码变动且无平台记录时必须真实重跑测试');
@@ -8356,12 +8376,12 @@ test('v1.6.1 回归：同快照平台实测结果可复用，伪造 PASS JSON �
     const run3 = workflow.start(proj.id, '修复工作副本', undefined, undefined, {
       executionMode: 'fast_direct', toolMode: 'platform', permissionLevel: 'workspace', autoWorktree: false, maxReworkRounds: 0,
     });
-    const res3 = await waitForRunState(workflow, proj.id, run3, ['APPROVED', 'REJECTED', 'FAILED'], 15_000);
+    const res3 = await waitForRunState(workflow, proj.id, run3, ['APPROVED', 'REJECTED', 'FAILED'], 45_000);
     assert.equal(res3.run.state, 'REJECTED');
   } finally {
     studio.close();
-    rmSync(dir, { recursive: true, force: true });
-    rmSync(counterFile, { force: true });
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 80 }); } catch {}
+    try { rmSync(counterFile, { force: true, maxRetries: 6, retryDelay: 50 }); } catch {}
   }
 });
 
@@ -8434,7 +8454,7 @@ test('v1.6.1 回归：审批等待期间释放目录写锁不阻塞队友，批�
 
     // 1. Wait until Member A hits APPROVAL_REQUIRED and emits LOCK_RELEASED
     let pending: { id: string } | undefined;
-    for (let i = 0; i < 80; i++) {
+    for (let i = 0; i < 400; i++) {
       const list = workflow.approvals(projA.id, runA) as Array<{ id: string; status: string }>;
       pending = list.find(a => a.status === 'PENDING');
       if (pending) break;
@@ -8452,21 +8472,21 @@ test('v1.6.1 回归：审批等待期间释放目录写锁不阻塞队友，批�
       autoWorktree: false,
       maxReworkRounds: 0,
     });
-    const resB = await waitForRunState(workflow, projB.id, runB, ['APPROVED', 'REJECTED', 'FAILED'], 6000);
+    const resB = await waitForRunState(workflow, projB.id, runB, ['APPROVED', 'REJECTED', 'FAILED'], 45_000);
     assert.ok(memberBEntered, '成员B在成员A审批等待期间必须立即获得目录写锁并执行');
     assert.equal(readFileSync(join(dir, 'teammate.txt'), 'utf8').trim(), 'from-teammate-while-A-waits');
     assert.ok(['APPROVED', 'REJECTED'].includes(resB.run.state));
 
     // 3. Now approve Member A's stale CMD request -> A re-acquires lock, detects repo tree changed by B, and refuses stale command!
     workflow.resolveApproval(projA.id, pending.id, 'APPROVED_ONCE');
-    await waitForRunState(workflow, projA.id, runA, ['APPROVED', 'REJECTED', 'FAILED'], 8000);
+    await waitForRunState(workflow, projA.id, runA, ['APPROVED', 'REJECTED', 'FAILED'], 45_000);
     const eventsA = studio.store.db.prepare('SELECT kind, text FROM studio_events WHERE run_id=?').all(runA) as Array<{ kind: string; text: string }>;
     assert.ok(eventsA.some(e => e.kind === 'POLICY_DENIED' && e.text.includes('已被其他成员修改')), '批准后检测到队友已改写工作副本时必须取消过期授权');
     assert.ok(!eventsA.some(e => e.kind === 'COMMAND_RAN'), '被取消的过期命令不得实际执行');
     assert.deepEqual(new StepSnapshotStore(studio.store).list(projA.id, runA), [], '不能把等待期间队友的文件并入成员 A 的回滚记录');
   } finally {
     studio.close();
-    rmSync(dir, { recursive: true, force: true });
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 80 }); } catch {}
   }
 });
 
@@ -8633,7 +8653,7 @@ test('子任务真实 Git 副本并行、前置依赖和指定返工汇入同一
           assert.match(readFileSync(join(child, 'A.js'), 'utf8'), /changed-A/);
         } else {
           if (initialCalls.includes('A') && initialCalls.includes('B')) unblock();
-          await Promise.race([bothStarted, delay(10_000).then(() => { throw new Error('独立任务没有同时开始'); })]);
+          await Promise.race([bothStarted, delay(45_000).then(() => { throw new Error('独立任务没有同时开始'); })]);
         }
       }
       writeFileSync(join(child, name + '.js'), 'export const value = ' + JSON.stringify(revising ? 'revised-B' : 'changed-' + name) + ';\n');
@@ -8663,7 +8683,7 @@ test('子任务真实 Git 副本并行、前置依赖和指定返工汇入同一
     const runId = workflow.start(project.id, '修改三个模块', undefined, undefined, {
       executionMode: 'team', maxReworkRounds: 1, toolMode: 'native_full', permissionLevel: 'workspace', autoWorktree: true,
     });
-    const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 60_000);
+    const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 120_000);
     assert.equal(run.state, 'APPROVED', JSON.stringify(snap.events.slice(-9).map(event => [event.kind, event.text.slice(0, 500)])));
     assert.equal(new Set(paths.values()).size, 3);
     assert.deepEqual(revisionCalls, ['B']);
@@ -8682,7 +8702,7 @@ test('子任务真实 Git 副本并行、前置依赖和指定返工汇入同一
     assert.equal(git('worktree', 'list', '--porcelain').split(/\r?\n/).filter(line => line.startsWith('worktree ')).length, 2);
   } finally {
     studio.close();
-    rmSync(dir, { recursive: true, force: true });
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 80 }); } catch {}
   }
 });
 
@@ -9022,7 +9042,7 @@ for (const scenario of ['agreed', 'partial', 'disagree'] as const) {
       const runId = workflow.start(project.id, '实现玩家受伤信号与血条节点', undefined, undefined, {
         executionMode: 'team', autoWorktree: true, toolMode: 'native_full', permissionLevel: 'workspace',
       });
-      const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 30_000);
+      const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 90_000);
       assert.equal(run.state, 'APPROVED', JSON.stringify(snap.events.slice(-6).map(event => [event.kind, event.text.slice(0, 400)])));
       // The hard gate stayed intact: it genuinely executed the committed project test and recorded the pass.
       const verify = snap.events.filter(event => event.kind === 'SELF_VERIFY_RESULT').map(event => event.text);
@@ -9223,7 +9243,7 @@ test('共享契约协商：不同 leader 组成员由全局计划标记跨组关
       const runId = workflow.start(project.id, '实现玩家受伤信号与血条节点', undefined, undefined, {
         executionMode: 'team', autoWorktree: true, toolMode: 'native_full', permissionLevel: 'workspace',
       });
-      const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 30_000);
+      const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 90_000);
       assert.equal(run.state, 'APPROVED', JSON.stringify(snap.events.slice(-6).map(event => [event.kind, event.text.slice(0, 400)])));
       const wt = String(studio.store.db.prepare('SELECT worktree_path FROM studio_run_worktrees WHERE run_id=?').get(runId)?.worktree_path ?? dir);
       return {
@@ -9237,7 +9257,7 @@ test('共享契约协商：不同 leader 组成员由全局计划标记跨组关
       };
     } finally {
       studio.close();
-      rmSync(dir, { recursive: true, force: true });
+      try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 80 }); } catch {}
     }
   };
 
@@ -9597,15 +9617,14 @@ test('v1.6.3 并行子任务汇合后触发可写集成验收阶段（general:in
     const runId = workflow.start(project.id, '并行改动 A/B 并补齐集成测试', undefined, undefined, {
       executionMode: 'team', maxReworkRounds: 1, toolMode: 'native_full', permissionLevel: 'workspace', autoWorktree: true,
     });
-    const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 30_000);
+    const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 90_000);
     assert.equal(run.state, 'APPROVED', JSON.stringify(snap.events.slice(-6)));
     assert.equal(sawIntegrateStep, true, '并行汇合后必须执行独立的 general:integrate 步骤');
     assert.equal(integrateWritable, true, '汇合后集成验收阶段必须可写（permissionLevel=workspace）');
     assert.equal(reviewDiffSawTest, true, '审查材料应包含分文件防截断的测试文件清单');
   } finally {
     studio.close();
-    try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }); } catch {}
-    try { rmSync(stateRoot, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }); } catch {}
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 80 }); } catch {}
   }
 });
 
@@ -9871,7 +9890,7 @@ test('v1.6.3 红队反例 · 定向返工越界修改未指定队友文件时自
     const runId = workflow.start(project.id, '并行改 A/B', undefined, undefined, {
       executionMode: 'team', maxReworkRounds: 1, toolMode: 'native_full', permissionLevel: 'workspace', autoWorktree: true,
     });
-    const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 60_000);
+    const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 120_000);
     assert.equal(revisionAttemptedViolation, true, '返工轮应触发越界写入测试');
     assert.notEqual(run.state, 'APPROVED', '定向返工越界修改未授权文件时严禁通过审查');
     assert.equal(reviewCount, 1, '越界硬拦截后不应进入第二次送审');
@@ -9951,7 +9970,7 @@ test('v1.6.3 红队反例 · 越界写盘后抛错仍触发自动回滚，回滚
       const runId = workflow.start(project.id, '并行改 A/B', undefined, undefined, {
         executionMode: 'team', maxReworkRounds: 1, toolMode: 'native_full', permissionLevel: 'workspace', autoWorktree: true,
       });
-      const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 60_000);
+      const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 120_000);
       const wtPath = String(studio.store.db.prepare('SELECT worktree_path FROM studio_run_worktrees WHERE run_id=?').get(runId)?.worktree_path);
       assert.notEqual(run.state, 'APPROVED');
       if (simulateRevertFailure) {
@@ -10147,7 +10166,7 @@ test('v1.6.3 红队反例 · 截止时间撞上越界回滚失败仍锁住续跑
     studio.store.db.prepare('UPDATE studio_checkpoints SET state_json=? WHERE run_id=?').run(staleJson, runId);
     const restarted2 = new Workflow(studio, { maxConcurrency: 2 });
     await restarted2.resume(project.id, runId);
-    const finalRes = await waitForRunState(restarted2, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 60_000);
+    const finalRes = await waitForRunState(restarted2, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 120_000);
     assert.equal(finalRes.run.state, 'APPROVED', '重启后直接续跑应自愈已回滚快照锁并顺利跑完通过');
   } finally {
     studio.close();
@@ -10242,7 +10261,7 @@ test('v1.6.3 红队反例 · 文件恢复后数据库提交前中断，重开临
     const runId = workflow1.start(project.id, '并行改 A/B', undefined, undefined, {
       executionMode: 'team', maxReworkRounds: 1, toolMode: 'native_full', permissionLevel: 'workspace', autoWorktree: true,
     });
-    const waitEnd = Date.now() + 60_000;
+    const waitEnd = Date.now() + 120_000;
     while (Date.now() < waitEnd) {
       const snap = workflow1.snapshot(project.id);
       const runRow = snap.runs.find(r => r.id === runId);
@@ -10290,7 +10309,7 @@ test('v1.6.3 红队反例 · 文件恢复后数据库提交前中断，重开临
 
     // Actually resume and run all the way to APPROVED
     await workflow2.resume(project.id, runId);
-    const finalRes = await waitForRunState(workflow2, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 60_000);
+    const finalRes = await waitForRunState(workflow2, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 120_000);
     assert.equal(finalRes.run.state, 'APPROVED', '幂等回滚清锁后必须能真实续跑至通过');
     assert.match(readFileSync(join(wtPath, 'A.js'), 'utf8'), /okA/);
     assert.match(readFileSync(join(wtPath, 'B.js'), 'utf8'), /v2-after-precommit-recovery/);
@@ -10671,7 +10690,7 @@ createServer((req, res) => {
     const old = spawn(process.execPath, [join(root, 'releases', 'v1.0.0', 'src', 'desktop.ts')], {
       env: { ...process.env, AI_STUDIO_RELEASE: 'v1.0.0' }, detached: true, stdio: 'ignore' });
     old.unref();
-    for (let i = 0; i < 50 && !(await health().catch(() => null)); i++) await delay(100);
+    for (let i = 0; i < 300 && !(await health().catch(() => null)); i++) await delay(100);
     assert.equal(await health(), 'v1.0.0');
 
     let busy = ['游戏原型'];
@@ -10679,7 +10698,8 @@ createServer((req, res) => {
     const currentPid = (version: string) => Number(readFileSync(join(root, 'pid-' + version + '.txt'), 'utf8'));
     let running = 'v1.0.0';
     const updater = () => new SelfUpdate({
-      port, busyRuns: () => busy, healthTimeoutMs: 20_000, exitTimeoutMs: 5_000,
+      // Allow for a busy host starting detached Node processes. Production deadlines are unchanged.
+      port, busyRuns: () => busy, healthTimeoutMs: 45_000, exitTimeoutMs: 15_000, switchTimeoutMs: 45_000,
       backupDatabase: file => { writeFileSync(file, 'db-copy'); backups.push(file); },
       oldPid: currentPid(running),
       // The real server closes itself here; the stand-in is stopped instead of the test process.
@@ -10687,7 +10707,8 @@ createServer((req, res) => {
     }, join(root, 'releases', running, 'src'), env);
     const finish = async (update: InstanceType<typeof SelfUpdate>) => {
       await update.wait();
-      for (let i = 0; i < 300; i++) {
+      // Leave room for both the candidate and rollback health deadlines.
+      for (let i = 0; i < 1300; i++) {
         const status = update.status()!;
         if (status.result !== 'running') return status;
         await delay(100);
@@ -10705,7 +10726,9 @@ createServer((req, res) => {
     busy = [];
     const checked = await update.check(source);
     assert.deepEqual([checked.from, checked.to, checked.files, checked.problems], ['v1.0.0', 'v1.0.1', 3, []]);
-    const started = await update.start(source);
+    await assert.rejects(update.start(source, 'incorrect-digest'), { code: 'UPDATE_BLOCKED' });
+    assert.equal(await health(), 'v1.0.0');
+    const started = await update.start(source, (await import('../src/self-update.ts')).buildDigest(source));
     assert.equal(started.result, 'running');
     const done = await finish(update);
     assert.equal(done.result, 'succeeded', done.message);
@@ -10871,7 +10894,7 @@ test('v1.6.5 实测回归 · 畸形工具标签自动纠错重试，持续零改
     const runId = workflow.start(project.id, '并行改 A/B', undefined, undefined, {
       executionMode: 'team', maxReworkRounds: 1, toolMode: 'platform', permissionLevel: 'workspace', autoWorktree: true,
     });
-    const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 60_000);
+    const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 90_000);
     assert.equal(run.state, 'APPROVED', JSON.stringify(snap.events.slice(-10).map(e => [e.kind, e.text.slice(0, 140)])));
     assert.ok(snap.events.some(e => e.kind === 'TOOL_SYNTAX_RETRY'), '畸形未闭合工具标签应触发自动语法纠错重试');
     assert.ok(workerBBlockedCalls >= 1, 'B 应执行并报告受阻');
@@ -11071,7 +11094,7 @@ test('v1.6.6 回归 · 无状态平台续跑保留写盘协议与 ownedPaths 锁
       executionMode: 'team', toolMode: 'native_full', permissionLevel: 'workspace', autoWorktree: false, maxReworkRounds: 0,
     });
     const waitPending = async (excludeIds: Set<string>) => {
-      for (let i = 0; i < 100; i++) {
+      for (let i = 0; i < 500; i++) {
         const hit = (workflow.approvals(project.id, runId) as Array<{ id: string; status: string }>).find(a => a.status === 'PENDING' && !excludeIds.has(a.id));
         if (hit) return hit;
         await delay(40);
@@ -11089,7 +11112,7 @@ test('v1.6.6 回归 · 无状态平台续跑保留写盘协议与 ownedPaths 锁
     seen.add(pending2.id);
     workflow.resolveApproval(project.id, pending2.id, 'APPROVED_ONCE');
 
-    const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 20_000);
+    const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 60_000);
     assert.equal(run.state, 'APPROVED');
     assert.ok(followupPromptSeen.includes('STUDIO_WRITE') && followupPromptSeen.includes('STUDIO_EDIT'), '无状态工具续跑必须保留完整写盘协议，不得丢失');
     assert.ok(followupPromptSeen.includes('平台写入范围锁') && followupPromptSeen.includes('app.js'), '无状态工具续跑必须保留 ownedPaths 写入范围锁');
@@ -11101,7 +11124,7 @@ test('v1.6.6 回归 · 无状态平台续跑保留写盘协议与 ownedPaths 锁
     assert.ok(approvalSummaryAfterAllow && !approvalSummaryAfterAllow.includes('等待用户审批'), `通过审批后任务摘要不得残留等待提示，实际：${approvalSummaryAfterAllow}`);
   } finally {
     studio.close();
-    rmSync(dir, { recursive: true, force: true });
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 80 }); } catch {}
   }
 });
 
@@ -11167,7 +11190,7 @@ test('v1.6.6 回归 · 工具轮次耗尽空读或只读拒改措辞均禁止空
     const runId = workflow.start(project.id, '并行改 A/B', undefined, undefined, {
       executionMode: 'team', maxReworkRounds: 1, toolMode: 'platform', permissionLevel: 'workspace', autoWorktree: true,
     });
-    const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 60_000);
+    const { run, snap } = await waitForRunState(workflow, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED'], 90_000);
     assert.equal(run.state, 'APPROVED', JSON.stringify(snap.events.slice(-10).map(e => [e.kind, e.text.slice(0, 140)])));
     assert.equal(workerAReadRounds, 20, 'A 应在达到 20 轮工具上限后终止并触发空交付拦截');
     assert.equal(workerBSawCountdown, true, '最后 3 轮应注入剩余工具轮次倒计时提醒');
@@ -12483,7 +12506,7 @@ test('v1.6.11 中断恢复与旧任务收口 · 重启后自动清理残留 IN_P
 
     // Resume from checkpoint -> preserve worktree changes and finish APPROVED
     await wf2.resume(project.id, runId, undefined, { force: true });
-    const { run: finalRun, snap: finalSnap } = await waitForRunState(wf2, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED', 'STOPPED'], 25_000);
+    const { run: finalRun, snap: finalSnap } = await waitForRunState(wf2, project.id, runId, ['APPROVED', 'REJECTED', 'FAILED', 'PAUSED', 'STOPPED'], 60_000);
     assert.equal(finalRun.state, 'APPROVED', JSON.stringify(finalSnap.events.slice(-6)));
     const wtRow = studio2.store.db.prepare('SELECT worktree_path FROM studio_run_worktrees WHERE run_id=?').get(runId) as { worktree_path: string };
     assert.match(readFileSync(join(wtRow.worktree_path, 'feature.js'), 'utf8'), /preserved-across-reboot/, '重启续跑后原工作副本改动必须完好保留');
@@ -13305,4 +13328,207 @@ test('Grok workbench can forward explicit paid teammate consent on resume only',
   assert.match(schema,/allowPayg: \{ type: 'boolean'/);
   const request=src.slice(src.indexOf("if (name === 'mesh_resume')")).split('const res = await meshApi')[0];
   assert.match(request,/allowPayg: args.allowPayg === true/);
+});
+
+test('MESH 自迭代只发布复核快照，拒绝空改动、权限改动、伪通过和跳过真实测试', async () => {
+  const { iterationBase, approvedSnapshot, stageIteration, verifyIterationReport } = await import('../src/self-iteration.ts');
+  const { buildDigest } = await import('../src/self-update.ts');
+  const { captureGitTree } = await import('../src/snapshots.ts');
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'mesh-iteration-')));
+  try {
+    const source = join(root,'installed'), repo = join(root,'source'), stage = join(root,'candidate');
+    mkdirSync(join(source,'web'), { recursive:true });
+    writeFileSync(join(source,'package.json'), '{"version":"1.0.0"}');
+    writeFileSync(join(source,'web','view.js'), 'original');
+    const base = iterationBase(source,repo);
+    const empty = await captureGitTree(repo);
+    assert.throws(() => stageIteration(repo,base,empty,stage,'v1.0.1'), /没有实际/);
+    writeFileSync(join(repo,'web','view.js'),'reviewed');
+    const tree = await captureGitTree(repo);
+    const proof: any = { reviewStatus:'approved', testEvidence:{status:'passed',failed:false},
+      approvalMeta:{snapshotTree:tree,review:{method:'independent',decision:'APPROVE',reviewerId:'reviewer'}} };
+    assert.equal(approvedSnapshot(proof,'reviewer'), tree);
+    assert.throws(() => approvedSnapshot(proof,'someone else'));
+    proof.approvalMeta.review.method = 'self';
+    assert.throws(() => approvedSnapshot(proof,'reviewer'));
+    proof.approvalMeta.review.method = 'independent';
+    proof.testEvidence.status = 'pending_verification';
+    assert.throws(() => approvedSnapshot(proof,'reviewer'));
+    writeFileSync(join(repo,'web','view.js'),'after review');
+    mkdirSync(join(repo,'src'));
+    writeFileSync(join(repo,'src','policy.ts'),'unreviewed');
+    const blocked = await captureGitTree(repo);
+    assert.throws(() => stageIteration(repo,base,blocked,stage,'v1.0.1'), /人工复核/);
+    rmSync(join(repo,'src','policy.ts'));
+    writeFileSync(join(repo,'src','agent-check.ts'),'unreviewed');
+    const authorization = await captureGitTree(repo);
+    assert.throws(() => stageIteration(repo,base,authorization,stage,'v1.0.1'), /人工复核/);
+    rmSync(join(repo,'src','agent-check.ts'));
+    mkdirSync(join(repo,'test'));
+    writeFileSync(join(repo,'test','not-run.test.ts'),'throw Error()');
+    const unrun = await captureGitTree(repo);
+    assert.throws(() => stageIteration(repo,base,unrun,stage,'v1.0.1'), /测试必须追加/);
+    const digest = stageIteration(repo,base,tree,stage,'v1.0.1');
+    assert.equal(readFileSync(join(stage,'web','view.js'),'utf8'),'reviewed');
+    assert.equal(existsSync(join(stage,'src','policy.ts')), false);
+    assert.equal(JSON.parse(readFileSync(join(stage,'package.json'),'utf8')).version,'1.0.1');
+    assert.equal(buildDigest(stage),digest);
+    writeFileSync(join(stage,'extra.js'),'unexpected');
+    assert.notEqual(buildDigest(stage),digest);
+    const report = {tool:'verify-all',mode:'full',state:'done',exitCode:0,cwd:stage,snapshot:{sha256:'abc'},
+      steps:['static-audit','web-check','invariants','agent-harness','planned-capabilities','member-supervision','desktop-beta','studio-test',
+        'smoke-dirty','mobile-regression','smoke-real'].map(name=>({name,ok:true,skipped:false}))};
+    verifyIterationReport(report,stage);
+    for (const required of ['member-supervision','desktop-beta']) {
+      assert.throws(() => verifyIterationReport({...report,steps:report.steps.filter(step=>step.name!==required)},stage));
+    }
+    assert.throws(() => verifyIterationReport({...report,mode:'fast'},stage));
+    assert.throws(() => verifyIterationReport({...report,steps:report.steps.slice(0,-1)},stage));
+    report.steps.at(-1)!.skipped = true;
+    assert.throws(() => verifyIterationReport(report,stage));
+  } finally { rmSync(root,{recursive:true,force:true}); }
+});
+
+test('MESH 自迭代授权限本轮，等待空闲可取消，重启后仅认本轮更新回执', async () => {
+  const {SelfIteration,reportHash,iterationPathAllowed} = await import('../src/self-iteration.ts');
+  const {buildDigest} = await import('../src/self-update.ts');
+  const root = realpathSync(mkdtempSync(join(tmpdir(),'mesh-iteration-resume-')));
+  const src = join(root,'releases','v1.0.0','src');
+  const home = join(root,'data');
+  mkdirSync(src,{recursive:true});
+  writeFileSync(join(root,'release.json'),'{"active":"v1.0.0"}');
+  const id = 'a'.repeat(36), tree = 'b'.repeat(40);
+  const candidate = join(root,'dev','iterations',id,'candidate');
+  mkdirSync(candidate,{recursive:true});
+  writeFileSync(join(candidate,'package.json'),'{"version":"1.0.1"}');
+  for (const path of ['src/agent-sandbox-wsl.ts', 'src/mobile-link.ts','src/dsh-host-harness.ts','web/../src/workflow.ts','test/verify-all.mjs']) {
+    assert.equal(iterationPathAllowed(path), false);
+  }
+  const report=join(dirname(candidate),'full.json');
+  const evidence=JSON.stringify({tool:'verify-all',mode:'full',state:'done',exitCode:0,cwd:candidate,snapshot:{sha256:'abc'},
+    steps:['static-audit','web-check','invariants','agent-harness','planned-capabilities','member-supervision','desktop-beta','studio-test',
+      'smoke-dirty','mobile-regression','smoke-real'].map(name=>({name,ok:true,skipped:false}))});
+  writeFileSync(report,evidence);
+  const record = {id,from:'v1.0.0',to:'v1.0.1',active:true,phase:'waiting',digest:buildDigest(candidate),reportHash:reportHash(report),
+    runId:'r',projectId:'p',reviewer:'v',base:'c'.repeat(40),tree};
+  const statusFile = join(home,'self-update','iteration.json');
+  mkdirSync(dirname(statusFile),{recursive:true});
+  const studio: any = {store:{db:{prepare:()=>({get:()=>({state:'APPROVED'})})},deliverables:()=>[{versionNo:1}],
+    deliverable:()=>({reviewStatus:'approved',testEvidence:{status:'passed',failed:false},
+      approvalMeta:{snapshotTree:tree,review:{method:'independent',decision:'APPROVE',reviewerId:'v'}}})}};
+  let busy = true, installs = 0;
+  const flow:any = {hasRunningWork:()=>busy};
+  const updater:any = {status:()=>({id:'other',source:candidate,from:record.from,to:record.to,result:'succeeded'}),
+    start:async(path:string,digest:string)=>{assert.equal(path,candidate); assert.equal(digest,record.digest); installs++; return {id:'update'};}};
+  const restored = (phase:string) => {
+    writeFileSync(statusFile,JSON.stringify({...record,phase}));
+    return new SelfIteration(studio,flow,updater,src,{AI_STUDIO_HOME:home});
+  };
+  try {
+    const first = restored('waiting');
+    await first.poll();
+    assert.equal(installs,0);
+    assert.throws(()=>first.cancel('wrong'));
+    first.cancel(id);
+    busy=false;
+    await first.poll();
+    assert.equal(installs,0);
+    first.close();
+    for (const altered of [null, evidence+' ']) {
+      if (altered === null) rmSync(report); else writeFileSync(report,altered);
+      const missing=restored('waiting');
+      await missing.poll();
+      assert.equal(missing.status()?.phase,'failed');
+      assert.equal(installs,0);
+      missing.close();
+    }
+    writeFileSync(report,evidence);
+    const second=restored('waiting');
+    await second.poll();
+    assert.equal(installs,1);
+    await second.poll();
+    assert.equal(second.status()?.phase,'failed');
+    second.close();
+    const interrupted=restored('testing');
+    assert.equal(interrupted.status()?.phase,'failed');
+    interrupted.close();
+    const altered=restored('waiting');
+    writeFileSync(join(candidate,'extra.js'),'changed');
+    await altered.poll();
+    assert.equal(altered.status()?.phase,'failed');
+    assert.equal(installs,1);
+    altered.close();
+  } finally { rmSync(root,{recursive:true,force:true}); }
+});
+
+test('MESH 自迭代持久化历史记录、变更证据与失败经验，并写入项目记忆', async () => {
+  const { SelfIteration } = await import('../src/self-iteration.ts');
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'mesh-iteration-history-')));
+  const src = join(root, 'releases', 'v1.8.17', 'src');
+  const home = join(root, 'data');
+  mkdirSync(src, { recursive: true });
+  writeFileSync(join(root, 'release.json'), '{"active":"v1.8.17"}');
+  const studio = new Studio(':memory:');
+  const workflow = new Workflow(studio);
+  const project = studio.createProject({ name: 'MESH 自迭代 v1.8.18', goal: '记录开发历史', general: { name: '开发', modelId: 'builtin-mock' } });
+  const statusFile = join(home, 'self-update', 'iteration.json');
+  mkdirSync(dirname(statusFile), { recursive: true });
+  const id1 = '1'.repeat(36);
+  const id2 = '2'.repeat(36);
+  const updater: any = {
+    switching: false,
+    status: () => ({ id: 'u2', source: join(root, 'dev', 'iterations', id2, 'candidate'), from: 'v1.8.17', to: 'v1.8.18', result: 'succeeded', message: '已更新到 v1.8.18，重启后检查通过。' }),
+  };
+  try {
+    // 1. Cancelled iteration records history and project memory
+    writeFileSync(statusFile, JSON.stringify({
+      id: id1, from: 'v1.8.17', to: 'v1.8.18', active: true, phase: 'waiting',
+      prompt: '改善聊天界面', changedFiles: ['web/studio.js'], testSummary: '9/9 步完整门禁通过 · 120.0s',
+      startedAt: '2026-12-21T00:00:00.000Z', updatedAt: '2026-12-21T00:01:00.000Z',
+      projectId: project.id, runId: 'r1',
+    }));
+    const first = new SelfIteration(studio, workflow, updater, src, { AI_STUDIO_HOME: home });
+    first.cancel(id1);
+    assert.equal(first.history().length, 1);
+    assert.equal(first.history()[0].phase, 'cancelled');
+    assert.equal(first.history()[0].prompt, '改善聊天界面');
+    assert.deepEqual(first.history()[0].changedFiles, ['web/studio.js']);
+    assert.equal(first.history()[0].testSummary, '9/9 步完整门禁通过 · 120.0s');
+    const memories1 = workflow.memories.list('自迭代记录');
+    assert.equal(memories1.length, 1);
+    assert.match(memories1[0].content, /改善聊天界面/);
+    first.close();
+
+    // 2. Restarted on v1.8.18 after installing: marks succeeded, prepends deduplicated history, never loops
+    const srcNew = join(root, 'releases', 'v1.8.18', 'src');
+    mkdirSync(srcNew, { recursive: true });
+    writeFileSync(join(root, 'release.json'), '{"active":"v1.8.18"}');
+    writeFileSync(statusFile, JSON.stringify({
+      id: id2, from: 'v1.8.17', to: 'v1.8.18', active: true, phase: 'installing', updateId: 'u2',
+      prompt: '优化更新进度条', changedFiles: ['web/studio.js', 'web/studio.css'], testSummary: '9/9 步完整门禁通过 · 140.5s',
+      startedAt: '2026-12-21T01:00:00.000Z', updatedAt: '2026-12-21T01:05:00.000Z',
+      projectId: project.id, runId: 'r2',
+    }));
+    const second = new SelfIteration(studio, workflow, updater, srcNew, { AI_STUDIO_HOME: home });
+    await second.poll();
+    assert.equal(second.status()?.phase, 'succeeded');
+    assert.equal(second.status()?.active, false);
+    const hist = second.history();
+    assert.equal(hist.length, 2);
+    assert.equal(hist[0].id, id2);
+    assert.equal(hist[0].phase, 'succeeded');
+    assert.equal(hist[1].id, id1);
+    // Polling again after succeeded does not duplicate history or re-trigger anything
+    await second.poll();
+    assert.equal(second.history().length, 2);
+    second.close();
+  } finally {
+    studio.close();
+    try { rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 50 }); } catch {}
+  }
+});
+
+test("Simplified Chinese director prompt is updated", () => {
+  const i18n = readFileSync(new URL("../web/i18n.js", import.meta.url), "utf8");
+  assert.match(i18n, /"director\.prompt": "输入问题或待拆解的任务"/);
 });

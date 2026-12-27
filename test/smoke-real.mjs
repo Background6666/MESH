@@ -1181,7 +1181,8 @@ async function checkNativeSession(account, primary, ui) {
   const { id } = await api(base + '/runs', {
     prompt: 'Repeat the exact marker from my previous message in this conversation. Reply with the marker only.',
     permissionLevel: 'read_only', deadlineAt: new Date(Date.now() + 60_000).toISOString(),
-    customTokenBudget: 20_000, externalConsent: { providers: ['codex'], limit: 2 },
+    // The resumed CLI reports ~20.1k including its session context before returning the marker.
+    customTokenBudget: 32_000, externalConsent: { providers: ['codex'], limit: 2 },
   });
   const runBase = base + '/runs/' + id;
   activeRuns.add(runBase);
@@ -1191,6 +1192,7 @@ async function checkNativeSession(account, primary, ui) {
     if (run?.state === 'RUNNING') return null;
     const events = snap.events.filter(event => event.run_id === id);
     assert.ok(events.some(event => event.kind === 'SESSION_RESUMED'), JSON.stringify(events.slice(-5)));
+    assert.equal(run.state, 'COMPLETED', events.filter(event => event.kind === 'PROJECT_PAUSED').at(-1)?.text);
     assert.ok(events.some(event => event.kind === 'FINAL_REPLY' && event.text.includes(marker)), 'Answer must remember the marker from the original chat');
     return true;
   }, 63_000);
@@ -1761,7 +1763,33 @@ async function main() {
     } else await checkNativeSession(c.account, lead, ui);
     return;
   }
-  if (!mobileOnly) await checkGmail(ui);
+  if (!mobileOnly) {
+    await ui.go('/');
+    await ui.wait('[data-open-self-update]');
+    await ui.click('[data-open-local-director]');
+    await ui.wait('#localDirectorBreakdown');
+    assert.equal(await ui.evaluate('document.querySelector("#localDirectorPrompt").value'), '');
+    assert.equal(await ui.evaluate('document.querySelector("#localDirectorChat").disabled'), true);
+    await ui.click('[data-close-modal]');
+    console.log('PASS local director dialog: no automatic task or message.');
+    // The temporary desktop is a development checkout. Simulate only the installed layout flag.
+    const info = await api('/api/self-update');
+    assert.equal(info.iteration, null);
+    await ui.evaluate(`(() => {
+      const original = window.fetch;
+      window.fetch = (path, options) => path === '/api/self-update'
+        ? Promise.resolve(Response.json({available:true,current:'v1.0.0',status:null,iteration:null}))
+        : original(path, options);
+    })()`);
+    await ui.click('[data-open-self-update]');
+    await ui.click('[data-iteration-open]');
+    await ui.set('#iterationPrompt', 'Improve the local view');
+    assert.equal(await ui.evaluate('document.querySelector("[data-iteration-start]").disabled'), true);
+    assert.equal(await ui.evaluate('document.querySelectorAll("[data-iteration-account]").length'), 2);
+    await ui.wait('#selfUpdateSource');
+    console.log('PASS iteration dialog and manual update coexist; no implicit authorization.');
+    await checkGmail(ui);
+  }
   if (gmailOnly) return;
   await checkPairedMobile(ui);
   await checkSteering(ui);

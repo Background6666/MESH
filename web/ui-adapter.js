@@ -1310,9 +1310,9 @@ const liveProviders = [
     { id: 'mock', name: '内置模拟', billingType: 'local' },
 ];
 
-async function request(path, body) {
-  const response = await fetch(path, body === undefined ? {} : {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+async function request(path, body, options = {}) {
+  const response = await fetch(path, body === undefined ? options : {
+    ...options, method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
   const data = await response.json().catch(() => null);
   if (!response.ok || data === null) {
@@ -2172,9 +2172,14 @@ function createLiveAdapter(onChange) {
       return request('/api/reminders');
     },
     reminderAction: (id, action, input = {}) => request('/api/reminders/' + encodeURIComponent(id) + '/' + action, input),
+    localDirectorModels: (port, signal) => request('/api/local-director/models?port=' + encodeURIComponent(port), undefined, { signal, redirect: 'error' }),
+    localDirectorChat: (input, signal) => request('/api/local-director/chat', input, { signal, redirect: 'error' }),
     selfUpdateInfo: () => request('/api/self-update'),
     checkSelfUpdate: source => request('/api/self-update/check', { source }),
     startSelfUpdate: source => request('/api/self-update/start', { source }),
+    startSelfIteration: ({ prompt, developer, reviewer, authorize }) =>
+      request('/api/self-update/iterate', { prompt, developer, reviewer, authorize }),
+    cancelSelfIteration: id => request('/api/self-update/cancel-iteration', { id }),
     listAgentAdapters: () => request('/api/agent-adapters'),
     runAgentCheck: (provider, force, spendQuota = false) => request('/api/agent-checks/run', { provider, force: Boolean(force), spendQuota: spendQuota === true }),
     listSkills: projectId => request('/api/skills' + (projectId ? '?projectId=' + encodeURIComponent(projectId) : '')),

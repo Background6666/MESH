@@ -1,5 +1,5 @@
 import { StudioError } from './types.ts';
-import type { BudgetTier, Provider, SessionCumulativeUsage } from './types.ts';
+import type { BudgetTier, Member, Model, Project, Provider, SessionCumulativeUsage } from './types.ts';
 
 export type BudgetProfile = {
   tier: BudgetTier;
@@ -229,7 +229,39 @@ export class RunTokenBudget {
     return Math.max(0, this.hardLimit - this.effectiveSpentTotal - this.reservedTokens);
   }
 
-  reserve(estimatedInput: number, estimatedOutput: number): BudgetReservation {
+  reserveCall(request: {
+    model: Model; member: Member; project: Project; prompt: string;
+    chatMessages?: Array<Record<string, unknown>>; trustedProtocol?: string;
+    recoveryAllowance: number; mayHandoff: boolean; mayUseDeepseek: boolean;
+  }) {
+    const { model, member, project, prompt, chatMessages, trustedProtocol, recoveryAllowance, mayHandoff } = request;
+    const chatInput = chatMessages?.length ? estimateTokens(JSON.stringify(chatMessages)) : 0;
+    if (this.hardLimit === null) {
+      const estIn = chatInput || estimateTokens(prompt);
+      return { reservation: this.reserve(estIn + recoveryAllowance, model.maxOutput), maxAllowedOutput: undefined, estIn };
+    }
+
+    // models.ts wraps the request in JSON and prepends a role/permission system
+    // message. DeepSeek can send the chat history instead, including tool results.
+    const wrapped = estimateTokens(JSON.stringify({ projectGoal: project.goal, memberName: member.name,
+      provider: model.provider, model: model.model, functionalIdentity: member.function, request: prompt }));
+    const system = (member.role === 'REVIEWER' ? 160 : 448)
+      + estimateTokens([member.name, model.name, model.model, project.instructions, project.workspaceDir, trustedProtocol].join('\n'));
+    const estIn = system + (chatInput || wrapped);
+    const schemaAllowance = request.mayUseDeepseek ? 2048 : 0;
+    const input = (mayHandoff ? system + Math.max(chatInput, wrapped) : estIn) + recoveryAllowance + schemaAllowance;
+
+    // A CLI/harness output request is advisory. A handoff can also send the
+    // request a second time under another client's system context. Keep one
+    // extra request's headroom, never charge it as measured/estimated usage.
+    const advisory = model.provider !== 'mock' && model.provider !== 'ollama' && !model.provider.endsWith('-api');
+    const headroom = advisory || mayHandoff ? input + model.maxOutput : 0;
+    const reservation = this.reserve(input + headroom, model.maxOutput, headroom === 0);
+    const maxAllowedOutput = Math.min(model.maxOutput, reservation.amount - input - headroom);
+    return { reservation, maxAllowedOutput, estIn };
+  }
+
+  reserve(estimatedInput: number, estimatedOutput: number, allowReducedOutput = true): BudgetReservation {
     const reqIn = Math.max(1, Math.round(estimatedInput));
     const reqOut = Math.max(1, Math.round(estimatedOutput));
     const amount = reqIn + reqOut;
@@ -239,14 +271,14 @@ export class RunTokenBudget {
     }
     if (this.effectiveSpentTotal + this.reservedTokens + amount > this.hardLimit) {
       const available = this.hardLimit - this.effectiveSpentTotal - this.reservedTokens;
-      if (available >= reqIn + 120) {
+      if (allowReducedOutput && available >= reqIn + 120) {
         this.reservedTokens += available;
         return { amount: available, settled: false };
       }
       const cacheNote = this.spentCached > 0 ? `，另已命中缓存 ${this.spentCached.toLocaleString('zh-CN')} Token（按 10% 折算）` : '';
       throw new StudioError(
         'TOKEN_BUDGET_EXCEEDED',
-        `本轮有效 Token 预算已达硬上限（有效已用 ${this.effectiveSpentTotal.toLocaleString('zh-CN')} / 上限 ${this.hardLimit.toLocaleString('zh-CN')} Token${cacheNote}，待预留 ${amount.toLocaleString('zh-CN')} Token）。已暂停并保留检查点，可追加额度后继续运行。`,
+        `本轮有效 Token 预算不足（有效已用 ${this.effectiveSpentTotal.toLocaleString('zh-CN')} / 上限 ${this.hardLimit.toLocaleString('zh-CN')} Token${cacheNote}，已预留 ${this.reservedTokens.toLocaleString('zh-CN')}，本次待预留 ${amount.toLocaleString('zh-CN')} Token${allowReducedOutput ? '' : '，含客户端或接力安全余量'}）。本次请求未发出，已暂停并保留检查点。`,
       );
     }
     this.reservedTokens += amount;
@@ -281,8 +313,9 @@ export class RunTokenBudget {
     if (this.hardLimit !== null && this.effectiveSpentTotal > this.hardLimit) {
       this.warned = true;
       throw new StudioError('TOKEN_BUDGET_EXCEEDED',
-        '本次模型返回的实际用量使本轮 Token 超过预算上限（' + this.effectiveSpentTotal.toLocaleString('zh-CN')
-        + ' / ' + this.hardLimit.toLocaleString('zh-CN') + '）。已保留检查点，追加预算后可继续。');
+        '本次模型返回后，本轮有效 Token 已超过预算上限（' + this.effectiveSpentTotal.toLocaleString('zh-CN')
+        + ' / ' + this.hardLimit.toLocaleString('zh-CN') + '）。已保留检查点，补足已结算用量还需 '
+        + (this.effectiveSpentTotal - this.hardLimit).toLocaleString('zh-CN') + ' Token。');
     }
     const prof = budgetProfile(this.tier);
     let warningTriggered = false;
@@ -310,7 +343,7 @@ export class RunTokenBudget {
       return;
     }
     this.unlimited = false;
-    this.hardLimit = Math.max(50_000, Math.round(hardLimit));
+    this.hardLimit = Math.max(1, Math.floor(hardLimit));
     this.warned = this.effectiveSpentTotal / this.hardLimit >= budgetProfile(this.tier).warnRatio;
   }
 

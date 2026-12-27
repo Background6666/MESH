@@ -5304,6 +5304,64 @@ dialog.attention-modal[data-kind="stalled"] .attention-reason-box {
 .self-update-step.is-failed .self-update-step-state { color: var(--danger, #c62828); }
 .self-update-step.is-running .self-update-step-state { color: var(--accent, #2f6feb); }
 .self-update-step-detail { color: var(--muted, #667); overflow-wrap: anywhere; }
+.self-update-overall { display: grid; gap: 4px; margin: 6px 0 10px; }
+.self-update-overall-head { display: flex; justify-content: space-between; font-size: 12.5px; font-weight: 600; color: var(--text-secondary); }
+.self-update-overall progress { width: 100%; height: 8px; accent-color: var(--green); }
+.iteration-meta { font-size: 12.5px; color: var(--text-secondary); margin-top: 6px; }
+.iteration-history { margin-top: 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-subtle); }
+.iteration-history summary { padding: 8px 12px; font-size: 13px; font-weight: 600; color: var(--text-secondary); cursor: pointer; }
+.iteration-history-list { list-style: none; margin: 0; padding: 0 12px 10px; display: grid; gap: 8px; }
+.iteration-history-item { padding: 8px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--border); font-size: 12.5px; }
+.iteration-history-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; font-weight: 600; }
+.iteration-history-item[data-phase="failed"] .iteration-history-head strong { color: var(--danger, #c62828); }
+.iteration-history-item[data-phase="succeeded"] .iteration-history-head strong { color: var(--green); }
+#localDirector { display: grid; gap: 12px; min-width: 0; overflow-wrap: anywhere; }
+#localDirector > p { margin: 0; line-height: 1.5; }
+.director-controls { display: flex; align-items: end; gap: 8px; flex-wrap: wrap; }
+.director-controls label { flex: 1 1 100px; min-width: 0; }
+.director-controls label:first-child { flex: 3 1 170px; }
+.director-controls select { min-width: 0; }
+#localDirectorPreview { max-height: 30vh; overflow: auto; gap: 12px; line-height: 1.55; white-space: pre-wrap; }
+#localDirectorPreview strong { color: var(--green); font-size: 12px; }
+#localDirectorActions span { flex-basis: 100%; text-align: end; }
+#localDirectorStatus { align-self: center; flex: 1 1 160px; }
+#localDirectorStatus.director-error { color: var(--red); }
+@media (max-width: 860px) {
+  .project-top-actions:has([data-open-local-director]) { max-width: 100%; flex-wrap: wrap; }
+}
+
+.self-update-modal { display: grid; gap: 12px; min-width: 0; overflow-wrap: anywhere; }
+.self-update-modal p { margin: 6px 0; line-height: 1.55; }
+.self-iteration, .iteration-progress {
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  font-size: 13px;
+}
+.self-iteration summary { padding: 12px; font-weight: 650; color: var(--green); cursor: pointer; }
+.iteration-progress { padding: 10px 12px; margin: 0; }
+.iteration-progress strong { margin-right: 8px; }
+.iteration-progress[data-iteration-phase="failed"] { color: var(--danger, #b3261e); }
+.iteration-progress[data-iteration-phase="succeeded"] strong { color: var(--green); }
+.iteration-progress p { margin-bottom: 0; white-space: pre-wrap; }
+.iteration-fields, .iteration-role { min-width: 0; border: 0; margin: 0; padding: 0; }
+.iteration-fields { padding: 0 12px 12px; }
+.iteration-fields textarea { resize: vertical; min-height: 72px; }
+.iteration-role { margin-top: 10px; }
+.iteration-role legend { padding: 0 0 5px; font-size: 12px; font-weight: 650; }
+.iteration-role select { min-width: 0; }
+.iteration-authorization {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 14px 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  cursor: pointer;
+}
+.iteration-authorization input { flex: none; margin: 3px 0 0; }
+[data-iteration-actions] { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 /* Reminders: several at once, each with a live countdown. */
 .reminder-sidebar { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
 .reminder-sidebar small { color: var(--muted, #667); font-variant-numeric: tabular-nums; }

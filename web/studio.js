@@ -1940,6 +1940,7 @@ function renderHomeView() {
       <div class="home-topbar">
         <button type="button" class="btn sm mobile-menu-btn" data-toggle-mobile-nav="1">${esc(t('home.mobileMenu'))}</button>
         ${navBackBtnHtml()}
+        ${localDirectorButton()}
         ${!ui.toolsOpen && window.innerWidth <= 860 ? `<button type="button" class="btn sm ghost" style="margin-left:auto" data-toggle-tools="1">${esc(t('home.toolsBtn'))}</button>` : ''}
       </div>
       <div class="home-inner">
@@ -4814,6 +4815,7 @@ function renderProjectView() {
             ${runningRun && activeRun && runningRun.id !== activeRun.id ? `<button type="button" class="btn xs primary" data-select-run="${esc(runningRun.id)}">● ${esc(t('topbar.runningJump', { round: runningRun.round }))}</button>` : ''}
           </div>
           <div class="project-top-actions">
+            ${localDirectorButton()}
             <button type="button" class="btn sm ghost top-ws-btn" data-open-workspace-modal="${esc(proj.id)}" title="${esc(proj.workspaceDir ? t('topbar.workspaceCurrentTip', { dir: proj.workspaceDir }) : t('topbar.workspaceBindTip'))}">📁 ${proj.workspaceDir ? esc(shortFolderName(proj.workspaceDir)) : esc(t('topbar.workspaceBind'))}</button>
             <button type="button" class="btn sm ghost project-config-trigger ${ui.popover?.kind === 'project_config' && ui.popover.projectId === proj.id ? 'active' : ''}" data-open-project-config="${esc(proj.id)}" aria-haspopup="menu" aria-expanded="${ui.popover?.kind === 'project_config' && ui.popover.projectId === proj.id ? 'true' : 'false'}" title="${getLocale() === 'en' ? 'Project settings: Auto-staffing, Rules, Schedules & Cross-project' : '项目配置：自动增员、项目规则、定时任务与跨项目协作'}">
               <span>⚙ ${getLocale() === 'en' ? 'Project' : '项目配置'}</span>
@@ -5308,8 +5310,6 @@ function closeModal() {
   ui.scheduleModal = null;
   ui.staffingPool = null;
   ui.remindersOpen = false;
-  if (ui.selfUpdate) clearTimeout(ui.selfUpdate.timer);
-  ui.selfUpdate = null;
   clearSettingsModalState();
   const modalToast = $('#modal-toast');
   if (modalToast) modalToast.hidden = true;
@@ -5519,6 +5519,161 @@ async function openMcpBridgeModal(projectId = ui.projectId) {
   } catch (err) {
     notify(err?.message || t('mcp.loadFailed'));
   }
+}
+
+function localDirectorButton() {
+  return adapter.demo ? '' : `<button type="button" class="btn sm" data-open-local-director="1" aria-haspopup="dialog">${esc(t('director.title'))}</button>`;
+}
+
+function openLocalDirector() {
+  if (adapter.demo) return;
+  const projectId = ui.view === 'project' ? ui.projectId : null;
+  const source = projectId && ($('#composerInput') || $('#memberDmInput'));
+  const chatKey = source?.form?.dataset.chatKey;
+  openModal(t('director.title'), `
+    <section id="localDirector">
+      <p class="field-hint">${esc(t('director.hint'))}</p>
+      <div class="director-controls">
+        <label class="input-label">${esc(t('core.model'))}<select class="select-input" id="localDirectorModel"></select></label>
+        <label class="input-label">${esc(t('core.port'))}<input class="text-input" id="localDirectorPort" type="number" required min="1" max="65535" value="11434"></label>
+        <button type="button" class="btn sm" id="localDirectorRefresh">${esc(t('btn.refreshModels'))}</button>
+      </div>
+      <div id="localDirectorPreview" class="preview-box" role="log" hidden></div>
+      <div class="modal-actions" id="localDirectorActions" hidden>
+        <button type="button" class="btn sm" id="localDirectorCopy">${esc(t('btn.copy'))}</button>
+        ${source ? `<button type="button" class="btn sm" id="localDirectorInsert">${esc(t('director.insert'))}</button>
+        <span class="field-hint">${esc(t('director.draft'))}</span>` : ''}
+      </div>
+      <label class="input-label">${esc(t('director.prompt'))}
+        <textarea id="localDirectorPrompt" class="textarea-input" rows="3" maxlength="12000" required></textarea>
+      </label>
+      <div class="modal-actions">
+        <span class="field-hint" id="localDirectorStatus" role="status"></span>
+        <button type="button" class="btn sm" id="localDirectorChat">${esc(t('director.chat'))}</button>
+        <button type="button" class="btn sm primary" id="localDirectorBreakdown">${esc(t('director.breakdown'))}</button>
+      </div>
+    </section>`);
+  const root = $('#localDirector');
+  const control = name => $('#localDirector' + name, root);
+  const port = control('Port'), model = control('Model'), prompt = control('Prompt');
+  const preview = control('Preview'), actions = control('Actions'), status = control('Status');
+  const controller = new AbortController();
+  $('#dialog').addEventListener('close', () => {
+    controller.abort();
+    root.remove();
+  }, { once: true });
+  // Keep the conversation in this dialog only. Never include project files, attachments or run history.
+  prompt.value = source?.value || '';
+  let history = [];
+  let busy = false;
+  function note(text = '', error = false) {
+    status.textContent = text;
+    status.classList.toggle('director-error', error);
+  }
+  function fail(error) {
+    const key = ({
+      INVALID_INPUT: 'invalid', MODEL_RESPONSE: 'incomplete', MODEL_TIMEOUT: 'timeout',
+      MODEL_LOCAL_ONLY: 'incompatible', MODEL_INCOMPATIBLE: 'incompatible', MODEL_NOT_INSTALLED: 'incompatible',
+    })[error?.code] || 'unavailable';
+    note(localizedResponseMessage(error?.message, 'director.' + key), true);
+  }
+  function sync() {
+    port.disabled = control('Refresh').disabled = prompt.readOnly = busy;
+    model.disabled = busy || !model.options.length;
+    control('Chat').disabled = control('Breakdown').disabled = busy || !model.value || !prompt.value.trim();
+  }
+  function clearConversation() {
+    history = [];
+    preview.replaceChildren();
+    preview.hidden = actions.hidden = true;
+    note();
+  }
+  let previous = '';
+  async function scan() {
+    if (busy || !port.reportValidity()) return;
+    if (model.value) previous = model.value;
+    busy = true;
+    model.replaceChildren();
+    sync();
+    note(t('director.scan'));
+    try {
+      const { models } = await adapter.localDirectorModels(port.valueAsNumber, controller.signal);
+      if (!root.isConnected) return;
+      if (previous && !models.includes(previous)) {
+        clearConversation();
+        if (models.length) model.add(new Option(t('director.choose'), ''));
+      }
+      for (const tag of models) model.add(new Option(tag, tag));
+      if (models.includes(previous)) model.value = previous;
+      note(models.length ? '' : t('director.empty'), !models.length);
+    } catch (error) {
+      fail(error);
+    } finally {
+      busy = false;
+      sync();
+    }
+  }
+  async function ask(mode) {
+    const text = prompt.value.trim();
+    if (busy || !model.value || !text) return;
+    if (text.length > 12000) return note(t('director.invalid'), true);
+    busy = true;
+    actions.hidden = true;
+    sync();
+    note(t('director.waiting'));
+    try {
+      const context = history.slice();
+      while (context.reduce((n, turn) => n + turn.content.length, 0) > 24000) context.splice(0, 2);
+      const reply = await adapter.localDirectorChat({
+        port: port.valueAsNumber, model: model.value, mode, prompt: text, history: context,
+      }, controller.signal);
+      if (!root.isConnected || !$('#dialog').open) return;
+      history.push({ role: 'user', content: text }, { role: 'assistant', content: reply.text });
+      if (history.length > 8) history.splice(0, 2);
+      preview.innerHTML = history.map(turn => `<div><strong>${esc(turn.role === 'user' ? t('director.you') : reply.model)}</strong><div>${esc(turn.content)}</div></div>`).join('');
+      preview.hidden = actions.hidden = false;
+      preview.scrollTop = preview.scrollHeight;
+      prompt.value = '';
+      note();
+    } catch (error) {
+      fail(error);
+    } finally {
+      busy = false;
+      sync();
+      if (root.isConnected && $('#dialog').open) prompt.focus();
+    }
+  }
+  port.oninput = () => {
+    previous = '';
+    clearConversation();
+    model.replaceChildren();
+    note(t('director.refresh'));
+    sync();
+  };
+  model.onchange = () => { clearConversation(); sync(); };
+  prompt.oninput = sync;
+  control('Refresh').onclick = scan;
+  control('Chat').onclick = () => ask('chat');
+  control('Breakdown').onclick = () => ask('breakdown');
+  control('Copy').onclick = async () => {
+    const copied = await copyTextToClipboard(history.at(-1).content);
+    note(t(copied ? 'btn.copied' : 'director.copyFailed'), !copied);
+  };
+  if (source) control('Insert').onclick = () => {
+    const target = $('#' + source.id);
+    if (ui.view !== 'project' || ui.projectId !== projectId || !target || target.form?.dataset.chatKey !== chatKey) {
+      return note(t('director.stale'), true);
+    }
+    const draft = [target.value, history.at(-1).content].filter(Boolean).join('\n\n');
+    if (target.maxLength > 0 && draft.length > target.maxLength) return note(t('director.tooLong'), true);
+    if (chatKey) ui.chatDrafts.set(chatKey, { ...ui.chatDrafts.get(chatKey), text: draft });
+    else getComposer(projectId).text = draft;
+    target.value = draft;
+    closeModal();
+    target.focus();
+  };
+  prompt.focus();
+  void scan();
 }
 
 async function openMeshCore(projectId) {
@@ -7463,17 +7618,195 @@ function updateReminderCountdowns() {
 
 /* ==================== SELF-UPDATE ==================== */
 
+// Keep watching a release after the dialog closes. Only the watched ID survives a page reload.
+const iterationWatchKey = 'mesh.selfIterationId';
+const updateState = {
+  info: null, check: null, busy: '', error: '', connectionError: '', reconcile: '', timer: null, revision: 0,
+  watchedId: null, progressHtml: '',
+};
+try { updateState.watchedId = sessionStorage.getItem(iterationWatchKey); } catch {}
+
+function iterationAccounts() {
+  return adapter.getConnectedAccounts().filter(account =>
+    account.status === 'connected' && account.billingType === 'subscription'
+    && account.providerId && !account.providerId.endsWith('-api') && !['mock', 'ollama'].includes(account.providerId)
+    && !['exhausted', 'offline', 'payg', 'local'].includes(accountQuotaStateOf(account)))
+    .map(account => ({
+      ...account,
+      models: (account.models || []).filter(model => model.id && !account.unavailableModels?.includes(model.id)),
+    })).filter(account => account.models.length);
+}
+
+function iterationRoleFields(role) {
+  return `<fieldset class="iteration-role">
+    <legend>${esc(t('selfUpdate.' + role))}</legend>
+    <div class="draft-grid-2">
+      <select class="select-input" data-iteration-account="${role}" aria-label="${esc(t('selfUpdate.account'))}"></select>
+      <select class="select-input" data-iteration-model="${role}" aria-label="${esc(t('selfUpdate.model'))}" disabled></select>
+    </div>
+  </fieldset>`;
+}
+
+function selfUpdateFields() {
+  return `<div class="self-update-modal">
+    <div data-update-progress aria-live="polite">${esc(t('selfUpdate.loading'))}</div>
+    <p data-self-update-restarting class="field-hint" role="status" hidden></p>
+    <div data-iteration-actions hidden>
+      <button type="button" class="btn sm" data-iteration-cancel="1">${esc(t('selfUpdate.cancel'))}</button>
+      <span class="field-hint">${esc(t('selfUpdate.cancelHint'))}</span>
+    </div>
+    <div data-update-fields></div>
+    <p class="staffing-pool-warning" role="alert" data-update-error hidden></p>
+  </div>`;
+}
+
+function updateInputs() {
+  return `<details class="self-iteration" hidden>
+      <summary data-iteration-open>${esc(t('selfUpdate.iteration'))}</summary>
+      <fieldset class="iteration-fields">
+        <label class="input-label">${esc(t('selfUpdate.prompt'))}
+          <textarea class="textarea-input" id="iterationPrompt" rows="3" maxlength="32000" data-iteration-prompt></textarea>
+        </label>
+        <p class="field-hint">${esc(t('selfUpdate.roles'))}</p>
+        <p class="staffing-pool-warning" data-iteration-empty hidden>${esc(t('selfUpdate.empty'))}</p>
+        ${iterationRoleFields('developer')}
+        ${iterationRoleFields('reviewer')}
+        <label class="iteration-authorization">
+          <input type="checkbox" id="iterationAuthorize" data-iteration-authorize>
+          ${esc(t('selfUpdate.authorize'))}
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn primary" data-iteration-start="1" disabled>${esc(t('selfUpdate.iterate'))}</button>
+        </div>
+      </fieldset>
+    </details>
+    <section data-manual-update>
+      <h3 class="staffing-pool-subtitle">${esc(t('selfUpdate.manual'))}</h3>
+      <label class="input-label">${esc(t('selfUpdate.source'))}
+        <input class="text-input" id="selfUpdateSource" value="${esc(localStorage.getItem('mesh.selfUpdateSource') || '')}" placeholder="D:\\AI Studio\\dev\\mesh">
+      </label>
+      <p class="field-hint">${esc(t('selfUpdate.sourceHint'))}</p>
+      <div data-update-inspection></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-self-update-check="1">${esc(t('selfUpdate.check'))}</button>
+        <button type="button" class="btn primary" data-self-update-start="1" disabled>${esc(t('selfUpdate.start'))}</button>
+      </div>
+    </section>`;
+}
+
+// Reconcile changed lists without choosing an account or model on the user's behalf.
+function iterationOptions(select, label, options) {
+  const html = `<option value="">${esc(label)}</option>` +
+    options.map(({ id, name }) => `<option value="${esc(id)}">${esc(name || id)}</option>`).join('');
+  if (select.options.length === options.length + 1 && options.every((option, i) =>
+    select.options[i + 1].value === option.id && select.options[i + 1].textContent === (option.name || option.id))) return;
+  const previous = select.value;
+  select.innerHTML = html;
+  if (options.some(option => option.id === previous)) select.value = previous;
+}
+
+function syncIterationChoices() {
+  const accounts = iterationAccounts();
+  $('[data-iteration-empty]').hidden = Boolean(accounts.length);
+  const options = accounts.map(account => ({
+    id: account.id,
+    name: joinMeta(adapter.getProvider(account.providerId)?.name || account.providerId, acctLabel(account) || account.id),
+  }));
+  for (const role of ['developer', 'reviewer']) {
+    const select = $(`[data-iteration-account="${role}"]`);
+    iterationOptions(select, t('selfUpdate.account'), options);
+    const account = accounts.find(item => item.id === select.value);
+    const models = $(`[data-iteration-model="${role}"]`);
+    if (models.dataset.account !== select.value) models.value = '';
+    models.dataset.account = select.value;
+    models.disabled = !account;
+    iterationOptions(models, t('selfUpdate.model'), account?.models || []);
+  }
+}
+
+function iterationRequest() {
+  const prompt = $('#iterationPrompt').value.trim();
+  if (!prompt || !$('#iterationAuthorize').checked) return null;
+  const accounts = iterationAccounts();
+  function binding(role) {
+    const accountId = $(`[data-iteration-account="${role}"]`).value;
+    const account = accounts.find(item => item.id === accountId);
+    const modelId = $(`[data-iteration-model="${role}"]`).value;
+    if (!account?.models.some(model => model.id === modelId)) return null;
+    return { accountId, providerId: account.providerId, modelId };
+  }
+  const developer = binding('developer');
+  const reviewer = binding('reviewer');
+  return developer && reviewer ? { prompt, developer, reviewer, authorize: true } : null;
+}
+
+function iterationLabel(iteration) {
+  if (iteration.active) return t('selfUpdate.running');
+  if (iteration.phase === 'succeeded') return t('selfUpdate.succeeded');
+  if (iteration.phase === 'cancelled') return t('selfUpdate.cancelled');
+  return t('selfUpdate.failed');
+}
+
+function updateRunning(info) {
+  return info?.status?.result === 'running' && !info.status.stale;
+}
+
+// Compute real overall percentage strictly from recorded steps and byte/file counters.
+// Never reaches 100% until the helper confirms the restarted new version passed health checks.
+function selfUpdatePercent(status) {
+  if (!status || !Array.isArray(status.steps)) return 0;
+  if (status.result === 'succeeded') return 100;
+  const weights = { inspect: 5, copy: 40, verify: 25, backup: 10, switch: 5, restart: 5, health: 10 };
+  let score = 0;
+  for (const step of status.steps) {
+    const w = weights[step.key];
+    if (!w) continue;
+    if (step.state === 'done' || step.state === 'skipped') score += w;
+    else if (step.state === 'running' && step.total > 0) score += w * Math.min(1, Math.max(0, (step.done || 0) / step.total));
+    else if (step.state === 'running') score += w * 0.4;
+  }
+  return Math.max(0, Math.min(99, Math.round(score)));
+}
+
+function sendDesktopNotice(title, body) {
+  try {
+    if (typeof Notification === 'function' && Notification.permission === 'granted') {
+      new Notification(title, { body });
+    }
+  } catch { /* Desktop notifications are optional. */ }
+}
+
 // Every line shown here is what the server or the update helper recorded: copied bytes, verified files, finished steps.
 // "Done" appears only when the helper saw the new version answer after the restart.
-function selfUpdateBody(state) {
-  const info = state.info;
-  if (!info) return `<p class="field-hint">${esc(state.error || t('selfUpdate.loading'))}</p>`;
-  const status = state.status;
-  const active = status && status.result === 'running' && !status.stale;
+function selfUpdateProgress(info) {
+  const { status, iteration, history } = info;
+  const active = updateRunning(info);
   const mb = bytes => (Number(bytes || 0) / 1048576).toFixed(1);
   const parts = [`<p class="field-hint">${esc(t('selfUpdate.current', { version: info.current || RELEASE_VERSION }))}</p>`];
   if (!info.available) parts.push(`<p class="staffing-pool-warning" role="alert">${esc(info.reason)}</p>`);
-  if (status) {
+  if (iteration) {
+    const filesLine = Array.isArray(iteration.changedFiles) && iteration.changedFiles.length
+      ? `<p class="iteration-meta">${esc(t('selfUpdate.changedFiles', {
+        count: iteration.changedFiles.length,
+        files: iteration.changedFiles.slice(0, 8).join(', ') + (iteration.changedFiles.length > 8 ? '…' : ''),
+      }))}</p>` : '';
+    const testLine = iteration.testSummary
+      ? `<p class="iteration-meta">${esc(t('selfUpdate.testEvidence', { summary: iteration.testSummary }))}</p>` : '';
+    const promptLine = iteration.prompt
+      ? `<p class="iteration-meta">${esc(iteration.prompt)}</p>` : '';
+    parts.push(`<div class="iteration-progress" data-iteration-phase="${esc(iteration.phase)}" data-iteration-active="${iteration.active}">
+      <strong>${esc(iterationLabel(iteration))}</strong>
+      ${esc(t('selfUpdate.progress', { from: iteration.from, to: iteration.to }))}
+      ${promptLine}
+      <p>${esc(iteration.message || iteration.phase)}</p>
+      ${filesLine}${testLine}
+      ${iteration.projectId && adapter.getProject(iteration.projectId)
+        ? `<button type="button" class="btn sm" data-iteration-project="${esc(iteration.projectId)}">${esc(t('selfUpdate.project'))}</button>` : ''}
+    </div>`);
+  }
+  // Don't show a previous release's result as the outcome of an ongoing iteration.
+  if (status && (!iteration?.active || active || iteration.phase === 'installing')) {
+    const pct = selfUpdatePercent(status);
     const rows = status.steps.filter(step => step.key !== 'rollback' || step.state !== 'pending').map(step => {
       const amount = step.key === 'copy' && step.total ? `${mb(step.done)}/${mb(step.total)} MB`
         : step.key === 'verify' && step.total && step.state === 'running' ? `${step.done || 0}/${step.total}` : '';
@@ -7486,8 +7819,14 @@ function selfUpdateBody(state) {
       </li>`;
     }).join('');
     parts.push(`<h3 class="staffing-pool-subtitle">${esc(t('selfUpdate.progress', { from: status.from, to: status.to }))}</h3>
+      <div class="self-update-overall" data-self-update-percent="${pct}">
+        <div class="self-update-overall-head">
+          <span>${esc(t('selfUpdate.overallProgress', { percent: pct }))}</span>
+          <span>${esc(status.from)} → ${esc(status.to)}</span>
+        </div>
+        <progress max="100" value="${pct}"></progress>
+      </div>
       <ol class="self-update-steps">${rows}</ol>`);
-    if (state.restarting) parts.push(`<p class="field-hint" data-self-update-restarting="1">${esc(t('selfUpdate.restarting', { seconds: state.restarting }))}</p>`);
     if (status.stale) parts.push(`<p class="staffing-pool-warning" role="alert">${esc(t('selfUpdate.stale'))}</p>`);
     if (!active && !status.stale) {
       const ok = status.result === 'succeeded';
@@ -7497,94 +7836,218 @@ function selfUpdateBody(state) {
       }
     }
   }
-  if (info.available && !active) {
-    const check = state.check;
-    const ready = check && check.source === state.source.trim() && !check.problems.length;
-    parts.push(`<label class="input-label">${esc(t('selfUpdate.source'))}
-        <input class="text-input" id="selfUpdateSource" value="${esc(state.source)}" placeholder="D:\\AI Studio\\dev\\mesh">
-      </label>
-      <p class="field-hint">${esc(t('selfUpdate.sourceHint'))}</p>`);
-    if (check) {
-      parts.push(`<p class="field-hint" data-self-update-check="1">${esc(t('selfUpdate.checked', { from: check.from, to: check.to, files: check.files, mb: mb(check.bytes) }))}${check.reuse ? ' ' + esc(t('selfUpdate.reuse')) : ''}</p>`);
-      for (const problem of check.problems) parts.push(`<p class="staffing-pool-warning" role="alert">${esc(problem)}</p>`);
-    }
-    parts.push(`<div class="modal-actions">
-        <button type="button" class="btn" data-self-update-check="1" ${state.busy ? 'disabled' : ''}>${esc(t('selfUpdate.check'))}</button>
-        <button type="button" class="btn primary" data-self-update-start="1" ${ready && !state.busy ? '' : 'disabled'}>${esc(t('selfUpdate.start'))}</button>
-      </div>`);
+  if (Array.isArray(history) && history.length) {
+    const items = history.slice(0, 10).map(item => {
+      const label = item.phase === 'succeeded' ? t('selfUpdate.succeeded')
+        : item.phase === 'cancelled' ? t('selfUpdate.cancelled') : t('selfUpdate.failed');
+      const time = item.finishedAt || item.updatedAt ? new Date(item.finishedAt || item.updatedAt).toLocaleString() : '';
+      const files = Array.isArray(item.changedFiles) && item.changedFiles.length
+        ? `<div class="iteration-meta">${esc(t('selfUpdate.changedFiles', {
+          count: item.changedFiles.length,
+          files: item.changedFiles.slice(0, 5).join(', ') + (item.changedFiles.length > 5 ? '…' : ''),
+        }))}</div>` : '';
+      const evidence = item.testSummary
+        ? `<div class="iteration-meta">${esc(t('selfUpdate.testEvidence', { summary: item.testSummary }))}</div>` : '';
+      return `<li class="iteration-history-item" data-phase="${esc(item.phase)}">
+        <div class="iteration-history-head">
+          <strong>${esc(label)} · ${esc(item.from)} → ${esc(item.to)}</strong>
+          <span>${esc(time)}</span>
+        </div>
+        ${item.prompt ? `<div class="iteration-meta">${esc(item.prompt)}</div>` : ''}
+        <p>${esc(item.message || '')}</p>
+        ${files}${evidence}
+      </li>`;
+    }).join('');
+    parts.push(`<details class="iteration-history">
+      <summary>${esc(t('selfUpdate.history', { count: history.length }))}</summary>
+      <ul class="iteration-history-list">${items}</ul>
+    </details>`);
   }
-  if (state.error) parts.push(`<p class="staffing-pool-warning" role="alert">${esc(state.error)}</p>`);
-  return `<div class="self-update-modal">${parts.join('')}</div>`;
+  return parts.join('');
+}
+
+function updateDialogOpen() {
+  return Boolean($('#dialog[open] .self-update-modal'));
+}
+
+function refreshUpdateButtons() {
+  const { info, check, busy, connectionError } = updateState;
+  const blocked = Boolean(busy || connectionError || updateState.reconcile || updateRunning(info) || info?.iteration?.active);
+  const source = $('#selfUpdateSource').value.trim();
+  $('#selfUpdateSource').disabled = Boolean(busy);
+  $('button[data-self-update-check]').disabled = blocked || !source;
+  $('[data-self-update-start]').disabled = blocked || !check || check.input !== source || Boolean(check.problems.length);
+  $('.iteration-fields').disabled = Boolean(busy);
+  const start = $('[data-iteration-start]');
+  start.disabled = blocked || !iterationRequest();
+  start.textContent = t(busy === 'iterate' ? 'selfUpdate.submitting' : 'selfUpdate.iterate');
 }
 
 function renderSelfUpdateModal() {
-  if (!ui.selfUpdate) return;
-  const input = document.getElementById('selfUpdateSource');
-  if (input) ui.selfUpdate.source = input.value;
-  openModal(esc(t('selfUpdate.title')), selfUpdateBody(ui.selfUpdate));
+  if (!updateDialogOpen()) return;
+  const state = updateState;
+  const { info, connectionError, error, busy, check } = state;
+  const message = $('[data-update-error]');
+  message.textContent = error || (!info ? connectionError : '');
+  message.hidden = !message.textContent;
+  const reconnect = $('[data-self-update-restarting]');
+  reconnect.hidden = !connectionError || !info;
+  reconnect.textContent = t('selfUpdate.reconnecting');
+  if (!info) {
+    if (connectionError) $('[data-update-progress]').textContent = '';
+    return;
+  }
+  // Polling must not replace a focused field, its selection, or a partially composed prompt.
+  const progress = selfUpdateProgress(info);
+  if (state.progressHtml !== progress) {
+    $('[data-update-progress]').innerHTML = progress;
+    state.progressHtml = progress;
+  }
+  $('[data-iteration-actions]').hidden = !info.iteration?.active || info.iteration.phase === 'installing';
+  $('[data-iteration-cancel]').disabled = Boolean(busy || connectionError || state.reconcile);
+  const fields = $('[data-update-fields]');
+  fields.hidden = !info.available || updateRunning(info) || Boolean(info.iteration?.active);
+  if (fields.hidden) return;
+  if (!fields.firstElementChild) fields.innerHTML = updateInputs();
+  $('.self-iteration').hidden = !('iteration' in info);
+  syncIterationChoices();
+  const inspection = $('[data-update-inspection]');
+  inspection.innerHTML = check ? `<p class="field-hint" data-self-update-check="1">${esc(t('selfUpdate.checked', {
+    from: check.from, to: check.to, files: check.files, mb: (Number(check.bytes || 0) / 1048576).toFixed(1),
+  }))}${check.reuse ? ' ' + esc(t('selfUpdate.reuse')) : ''}</p>` +
+    check.problems.map(problem => `<p class="staffing-pool-warning" role="alert">${esc(problem)}</p>`).join('') : '';
+  refreshUpdateButtons();
+}
+
+function observeIteration(iteration, submitted = false) {
+  const state = updateState;
+  const nextId = iteration?.active ? iteration.id : null;
+  if (iteration && !iteration.active && (submitted || state.watchedId === iteration.id)) {
+    const headline = iterationLabel(iteration);
+    notify(joinMeta(headline, iteration.message));
+    sendDesktopNotice(`MESH · ${headline}`, iteration.message || `${iteration.from} → ${iteration.to}`);
+  }
+  if (state.watchedId === nextId) return;
+  state.watchedId = nextId;
+  try {
+    if (nextId) sessionStorage.setItem(iterationWatchKey, nextId);
+    else sessionStorage.removeItem(iterationWatchKey);
+  } catch { /* In-memory polling still works without browser storage. */ }
+}
+
+function scheduleUpdatePoll() {
+  const state = updateState;
+  clearTimeout(state.timer);
+  const running = updateRunning(state.info) || state.watchedId || state.reconcile;
+  if (running || updateDialogOpen()) {
+    state.timer = setTimeout(refreshSelfUpdate, running ? 1500 : 5000);
+  }
 }
 
 async function refreshSelfUpdate() {
-  const state = ui.selfUpdate;
-  if (!state) return;
+  const state = updateState;
+  if (state.busy) return;
   clearTimeout(state.timer);
+  const revision = ++state.revision;
   try {
     const info = await adapter.selfUpdateInfo();
-    if (ui.selfUpdate !== state) return;
+    if (revision !== state.revision) return;
+    const finished = (updateRunning(state.info) && !updateRunning(info))
+      || (state.watchedId && state.watchedId === info.iteration?.id && !info.iteration.active);
+    const recovered = state.reconcile === 'iterate' && info.iteration && info.iteration.id !== state.info?.iteration?.id;
+    if (recovered || (state.reconcile === 'cancel' && info.iteration?.phase === 'cancelled')
+      || (state.reconcile === 'start' && info.status?.id !== state.info?.status?.id)) state.error = '';
+    state.reconcile = '';
+    state.connectionError = '';
     state.info = info;
-    state.status = info.status;
-    state.restarting = 0;
-    if (state.waitingFor && info.status?.result !== 'running') {
-      // The new server answers: show the version it really runs.
-      const health = await fetch('/api/health').then(response => response.json()).catch(() => null);
-      if (typeof health?.version === 'string') RELEASE_VERSION = health.version;
+    observeIteration(info.iteration, recovered);
+    if (finished) {
+      state.check = null;
+      void fetch('/api/health').then(response => response.json()).then(health => {
+        if (typeof health?.version !== 'string') return;
+        RELEASE_VERSION = health.version;
+        const pill = $('[data-open-self-update]');
+        if (pill) pill.textContent = RELEASE_VERSION;
+      }).catch(() => {});
     }
   } catch (error) {
-    if (ui.selfUpdate !== state) return;
-    // While the server restarts nothing answers; that is part of the update, not a result.
-    if (state.waitingFor) state.restarting = (state.restarting || 0) + 1;
-    else state.error = error.message;
+    if (revision !== state.revision) return;
+    // Restart gaps aren't failures. Retry reads only, never replay a POST.
+    state.connectionError = error.message;
   }
   renderSelfUpdateModal();
-  if (state.waitingFor && (state.restarting || state.status?.result === 'running')) {
-    state.timer = setTimeout(() => void refreshSelfUpdate(), 1000);
-  } else {
-    state.waitingFor = null;
-  }
+  scheduleUpdatePoll();
 }
 
 function openSelfUpdateModal() {
-  ui.selfUpdate = { info: null, status: null, check: null, source: localStorage.getItem('mesh.selfUpdateSource') || '', error: '', busy: false, restarting: 0, waitingFor: null, timer: null };
-  renderSelfUpdateModal();
-  void refreshSelfUpdate().then(() => {
-    if (ui.selfUpdate?.status?.result === 'running' && !ui.selfUpdate.status.stale) {
-      ui.selfUpdate.waitingFor = ui.selfUpdate.status.to;
-      void refreshSelfUpdate();
+  const state = updateState;
+  state.progressHtml = '';
+  state.check = null;
+  state.error = '';
+  openModal(esc(t('selfUpdate.title')), selfUpdateFields());
+  const fields = $('[data-update-fields]');
+  fields.addEventListener('input', event => {
+    if (event.target.id === 'selfUpdateSource') {
+      state.check = null;
+      $('[data-update-inspection]').replaceChildren();
     }
+    refreshUpdateButtons();
   });
+  fields.addEventListener('change', event => {
+    if (event.target.matches('[data-iteration-account]')) syncIterationChoices();
+    refreshUpdateButtons();
+  });
+  void refreshSelfUpdate();
 }
 
 async function selfUpdateAction(kind) {
-  const state = ui.selfUpdate;
-  if (!state) return;
-  renderSelfUpdateModal();
-  const source = state.source.trim();
-  localStorage.setItem('mesh.selfUpdateSource', source);
-  state.busy = true;
+  const state = updateState;
+  const { info } = state;
+  if (!updateDialogOpen() || !info || state.busy || state.connectionError || state.reconcile) return;
+  const cancel = kind === 'cancel';
+  if (cancel) {
+    if (!info.iteration?.active || info.iteration.phase === 'installing') return;
+  } else if (!info.available || info.iteration?.active || updateRunning(info)) return;
+  const request = kind === 'iterate' ? iterationRequest() : null;
+  if (kind === 'iterate' && !request) return;
+  const source = $('#selfUpdateSource')?.value.trim();
+  if (kind === 'check' || kind === 'start') {
+    if (!source || (kind === 'start' && (state.check?.input !== source || state.check.problems.length))) return;
+    localStorage.setItem('mesh.selfUpdateSource', source);
+  }
+  // Invalidate an outstanding GET before starting a mutation, even across close/reopen.
+  ++state.revision;
+  clearTimeout(state.timer);
+  state.busy = kind;
   state.error = '';
   renderSelfUpdateModal();
   try {
-    if (kind === 'check') state.check = await adapter.checkSelfUpdate(source);
+    if (kind === 'check') {
+      state.check = null;
+      // The backend resolves paths, so compare edits with the original input, not the normalized path.
+      state.check = { ...await adapter.checkSelfUpdate(source), input: source };
+    } else if (kind === 'start') info.status = await adapter.startSelfUpdate(source);
     else {
-      state.status = await adapter.startSelfUpdate(source);
-      state.waitingFor = state.status.to;
+      info.iteration = cancel ? await adapter.cancelSelfIteration(info.iteration.id) : await adapter.startSelfIteration(request);
+      observeIteration(info.iteration, true);
+      if (!cancel && updateDialogOpen() && $('.self-iteration')) {
+        $('.self-iteration').open = false;
+        $('#iterationAuthorize').checked = false;
+        $('#iterationPrompt').value = '';
+        for (const select of document.querySelectorAll('.iteration-role select')) select.value = '';
+      }
     }
   } catch (error) {
     state.error = error.message;
+    // A lost response can mean the server accepted the request. Confirm status before enabling a retry.
+    if (kind !== 'check') state.reconcile = kind;
+    if (kind === 'iterate' && $('#iterationAuthorize')) $('#iterationAuthorize').checked = false;
+    if (!updateDialogOpen()) notify(state.error);
+  } finally {
+    state.busy = '';
+    renderSelfUpdateModal();
+    void refreshSelfUpdate();
   }
-  state.busy = false;
-  renderSelfUpdateModal();
-  if (state.waitingFor) void refreshSelfUpdate();
 }
 
 function renderStaffingPoolModal() {
@@ -8763,6 +9226,7 @@ async function handleClick(event) {
   if (btn.dataset.openStaffingPool) {
     return openStaffingPoolModal(btn.dataset.openStaffingPool);
   }
+  if (btn.dataset.openLocalDirector) return openLocalDirector();
   if (btn.dataset.openSelfUpdate) return openSelfUpdateModal();
   if (btn.dataset.openReminders) {
     ui.remindersOpen = true;
@@ -8785,6 +9249,12 @@ async function handleClick(event) {
     if (!['snooze', 'dismiss', 'delete'].includes(action)) return;
     return void reminderCommand(() => adapter.reminderAction(btn.dataset.reminderTarget, action, action === 'snooze' ? { minutes: 10 } : {}));
   }
+  if (btn.dataset.iterationProject) {
+    closeModal();
+    return openProject(btn.dataset.iterationProject, { runId: updateState.info?.iteration?.runId, tab: 'output' });
+  }
+  if (btn.dataset.iterationStart) return selfUpdateAction('iterate');
+  if (btn.dataset.iterationCancel) return selfUpdateAction('cancel');
   if (btn.dataset.selfUpdateCheck) return selfUpdateAction('check');
   if (btn.dataset.selfUpdateStart) return selfUpdateAction('start');
   if (btn.dataset.selfUpdateReload) return location.reload();
@@ -10852,8 +11322,6 @@ $('#dialog')?.addEventListener('close', () => {
   ui.scheduleModal = null;
   ui.staffingPool = null;
   ui.remindersOpen = false;
-  if (ui.selfUpdate) clearTimeout(ui.selfUpdate.timer);
-  ui.selfUpdate = null;
   clearSettingsModalState();
 });
 window.addEventListener('scroll', () => {
@@ -12009,6 +12477,7 @@ function startDesktopBlockerStream() {
 }
 
 render();
+if (!adapter.demo && updateState.watchedId) void refreshSelfUpdate();
 void adapter.init().then(async () => {
   markAttentionSeeded();
   startDesktopBlockerStream();

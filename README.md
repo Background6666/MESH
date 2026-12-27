@@ -1,5 +1,7 @@
 # MESH Desktop Beta
 
+**Windows source preview · v1.8.22-beta.1**
+
 MESH is a local workspace for coordinating AI agents on Windows. Give a task to one agent or a team, see what each member did, and review the results. If a run stalls, you can pause it, replace a member, or pick it up again after a restart.
 
 ## Quick start
@@ -22,6 +24,18 @@ If the default port is busy, run `$env:MESH_BETA_PORT = "42942"` in PowerShell b
 
 ## What to try
 
+### Plan locally before starting a run
+
+Open **Local director** on the home page or in a project. Select a locally installed Ollama text model and choose **Chat locally** or **Break down task**. For example, ask for a two-step check of a game's start button. Edit the plan before copying it into a task.
+
+The director sends your prompt and up to four recent exchanges to Ollama on this computer. It has no workspace tools and cannot assign work or approve changes. Closing the dialog clears its conversation. The optional model runs separately from the desktop app. Start Ollama on the same computer (default port 11434) and download a text model such as `qwen3:4b-instruct` to try it.
+
+### Verify a change
+
+Ask an agent to edit one named file in a disposable Git project. Compare its report with the file diff, test result and review. MESH checks for actual changes before accepting a requested edit. A handoff means another agent has taken over. The outcome still depends on what that agent delivers.
+
+In platform mode, Codex file operations use the CLI's structured final response. Progress messages cannot trigger edits. Use a Codex CLI build that supports `--output-schema` for these operations.
+
 ### Long conversations
 
 Change an earlier requirement, restart MESH, and continue in the same project. MESH keeps the original history locally and sends a shorter excerpt of goals, constraints, progress, and recent messages. The three context settings cap this excerpt at 900, 1,800, or 3,200 characters.
@@ -32,7 +46,9 @@ The local summarizer uses rules and can miss details. Put lasting requirements i
 
 If a single agent finishes a read-only request and the first plain-text reply puts the run over budget, MESH can reuse that reply after you raise the limit. This avoids paying for the same answer twice. The key inputs and permissions must still match.
 
-The reuse window is 24 hours. It does not set a data deletion deadline. Tool calls, file edits, backup accounts, and native CLI sessions are excluded.
+The reuse window is 24 hours. It does not set a data deletion deadline. A fallback reply is eligible only when MESH can identify the account and verify that routing rules, permissions and inputs still match. Tool calls, file edits and native CLI sessions are excluded.
+
+MESH now reserves room for context and possible fallback calls before sending a request. A low budget can pause a run before the first call. Actual provider usage can still exceed the estimate.
 
 ### Choosing a team
 
@@ -65,7 +81,7 @@ Keep the local port private. Leave credentials, project conversations, the data 
 | `npm run test:beta` | Context summaries, routing, budgets, and handoffs |
 | `node test/verify-all.mjs --fast --studio-shards 3` | Offline desktop regression suite with Node.js 24 and Git |
 
-This Windows source preview does not include a native installer, mobile build project, or remote relay deployment package.
+This Windows source preview does not include a native installer, mobile build project, or remote relay deployment package. The self-improvement and rollback code requires an installed MESH release layout. The portable launcher cannot replace its own files. To update this preview, stop the server and extract a fresh copy. Reuse your existing external data folder via `MESH_BETA_HOME`.
 
 To [report a problem](https://github.com/Background6666/MESH/issues), include your Windows and Node.js versions, how you connected the model, the shortest steps to reproduce the problem, and what you expected to happen.
 

@@ -707,10 +707,16 @@ export function buildCodexResumeArgs(
   ];
 }
 
-export function parseCodexOutput(output: string): ModelResponse { return parseCodex(output); }
+export function parseCodexOutput(output: string, fileReply = false): ModelResponse { return parseCodex(output, fileReply); }
 export function parseClaudeOutput(output: string): ModelResponse { return parseClaude(output); }
 
-function parseCodex(output: string): ModelResponse {
+// Codex may emit an edit in commentary, followed by a summary or a native tool error.
+// Drafts are never actions. Require the final response itself to carry the protocol.
+const fileReplySchema = {
+  type: 'object', additionalProperties: false, required: ['mesh_response'],
+  properties: { mesh_response: { type: 'string', description: 'Exact MESH plain text reply. For an operation put the complete authorized STUDIO block here, then stop and wait for its receipt.' } },
+};
+function parseCodex(output: string, fileReply = false): ModelResponse {
   let answer = '';
   let usage: Json = {};
   let completed = false;
@@ -722,11 +728,19 @@ function parseCodex(output: string): ModelResponse {
     if (event.type === 'thread.started' && typeof event.thread_id === 'string' && event.thread_id.trim()) {
       sessionId = event.thread_id.trim();
     }
-    if (event.type === 'item.completed' && item.type === 'agent_message' && typeof item.text === 'string') answer = item.text;
+    if (event.type === 'item.completed' && item.type === 'agent_message' && (item.phase == null || item.phase === 'final_answer') && typeof item.text === 'string') answer = item.text;
     if (event.type === 'turn.completed') { completed = true; usage = asObject(event.usage); }
     if (event.type === 'turn.failed') throw cliFailure(JSON.stringify(event.error), 'codex');
   }
   if (!completed || !answer.trim()) throw new StudioError('MODEL_RESPONSE', 'Codex 没有返回完整答复。');
+  if (fileReply) {
+    let reply: Json = {};
+    try { reply = asObject(JSON.parse(answer)); } catch { /* reject invalid replies below */ }
+    if (typeof reply.mesh_response !== 'string' || !reply.mesh_response.trim() || Object.keys(reply).length !== 1) {
+      throw new StudioError('MODEL_RESPONSE', 'Codex 最终答复未满足文件协议，未执行任何草稿。');
+    }
+    answer = reply.mesh_response;
+  }
   return {
     answer,
     input: count(usage.input_tokens),
@@ -1942,6 +1956,15 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
       const status = await runCli(provider,executable,['login','status','-c','cli_auth_credentials_store="file"'],cwd,10000,'',execution?.codexHome,sig);
       if (!/logged in using ChatGPT/i.test(status)) throw new StudioError('MODEL_AUTH','请使用官方 Codex 的 ChatGPT 账号授权。');
       const winScopedHint = codexPlatformHint(mode, effectiveCliMode);
+      const fileReply = effectiveCliMode === 'platform' && execution?.platformFileReply === true;
+      const replyArgs: string[] = [];
+      let platformSystem = codexPlatformInstructions(system);
+      if (fileReply) {
+        const schemaPath = join(cwd, 'mesh-response-schema.json');
+        await writeFile(schemaPath, JSON.stringify(fileReplySchema), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+        replyArgs.push('--output-schema', schemaPath);
+        platformSystem += '\nOnly the final JSON field mesh_response reaches MESH. Never use commentary or native tools. Put the complete permitted block in that field, including literal line breaks in its decoded text. End the turn immediately. MESH gives results in the next turn.';
+      }
       const persist = Boolean(execution?.persistSession) && (effectiveCliMode === 'native_full' || resumeRequired);
       const resumeId = persist && typeof execution?.resumeSessionId === 'string' && /^[a-z0-9_-]{8,96}$/i.test(execution.resumeSessionId.trim())
         ? execution.resumeSessionId.trim()
@@ -1951,8 +1974,8 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
           const args = buildCodexResumeArgs(resumeId, tools, model.model, effort);
           if (resumeRequired) {
             const instructions = join(cwd, 'mesh-platform-instructions.md');
-            await writeFile(instructions, codexPlatformInstructions(system), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-            args.splice(-2, 0, '-c', 'model_instructions_file=' + JSON.stringify(instructions.replace(/\\/g, '/')));
+            await writeFile(instructions, platformSystem, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+            args.splice(-2, 0, ...replyArgs, '-c', 'model_instructions_file=' + JSON.stringify(instructions.replace(/\\/g, '/')));
           }
           const resumedOutput = await runCli(
             provider,
@@ -1964,7 +1987,7 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
             execution?.codexHome,
             sig,
           );
-          const parsed = parseCodex(resumedOutput);
+          const parsed = parseCodex(resumedOutput, fileReply);
           if (resumeRequired && parsed.sessionId !== resumeId) throw resumeFailure();
           return { ...parsed, sessionId: parsed.sessionId ?? resumeId, sessionResumed: true, toolMode: effectiveCliMode };
         } catch (resumeErr) {
@@ -1980,7 +2003,7 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
       const instructionArgs: string[] = [];
       if (effectiveCliMode === 'platform') {
         const instructions = join(cwd, 'mesh-platform-instructions.md');
-        await writeFile(instructions, codexPlatformInstructions(system), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+        await writeFile(instructions, platformSystem, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
         instructionArgs.push('-c', 'model_instructions_file=' + JSON.stringify(instructions.replace(/\\/g, '/')));
       }
       const freshPrompt = (instructionArgs.length ? '' : system) + winScopedHint + '\n' + request;
@@ -1989,11 +2012,11 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
         ...(tools.useUserConfig ? [] : ['--ignore-user-config']),
         '--skip-git-repo-check',
         ...tools.args,
-        ...instructionArgs,
+        ...instructionArgs, ...replyArgs,
         '--model',model.model,
         ...(effort ? ['-c', 'model_reasoning_effort=' + JSON.stringify(effort)] : []),'-',
       ],cwd,cliTimeout,freshPrompt,execution?.codexHome,sig);
-      const parsed = parseCodex(output);
+      const parsed = parseCodex(output, fileReply);
       return { ...parsed, sessionId: persist ? parsed.sessionId : null, sessionResumed: false, toolMode: effectiveCliMode };
     }
     if (provider === 'antigravity') {

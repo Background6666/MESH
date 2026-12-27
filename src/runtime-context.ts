@@ -37,7 +37,7 @@ export function requestsPlatformUpgrade(message: string): boolean {
 }
 
 export const platformUpgradeReminder =
-  '这项需求会修改 MESH · 脉思自身。请在独立 Git 开发副本中修改和验证，不要直接改动正式版。正式版升级由用户亲自执行。';
+  '这项需求会修改 MESH · 脉思自身。请在独立 Git 开发副本中修改和验证，不要直接改动正式版。已授权的自迭代任务由桌面更新器在独立审查和完整门禁通过后安装，其他任务由用户选择更新。';
 
 function inspectGit(workspaceDir: string | null): GitState {
   if (!workspaceDir) return { status: 'unbound' };
@@ -77,7 +77,7 @@ export function formatRuntimeContext(input: RuntimeInput, userMessage: string): 
       git: inspectGit(input.workspaceDir),
       selfUpgrade,
     }),
-    '涉及本平台自身的升级、开发或发布时，不要直接改动正式版。由用户负责执行正式版升级。',
+    '涉及本平台自身的升级、开发或发布时，不要直接改动正式版。由桌面更新器根据用户授权执行升级。',
     ...(selfUpgrade ? [platformUpgradeReminder] : []),
   ].join('\n');
 }
