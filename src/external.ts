@@ -225,7 +225,7 @@ function isolatedCodexHome(): string {
   return join(process.env.AI_STUDIO_HOME || fileURLToPath(new URL('../../preview-data/', import.meta.url)), 'codex-home');
 }
 
-function cliEnvironment(client: CliId, codexHome?: string): NodeJS.ProcessEnv {
+export function cliEnvironment(client: CliId, codexHome?: string): NodeJS.ProcessEnv {
   const approved = new Set(['PATH','SYSTEMROOT','WINDIR','COMSPEC','PATHEXT','HOME','USERPROFILE','HOMEDRIVE','HOMEPATH',
     'LOCALAPPDATA','APPDATA','PROGRAMFILES','PROGRAMFILES(X86)','PROGRAMDATA','TEMP','TMP','TMPDIR','LANG','LC_ALL',
     client === 'codex' ? 'CODEX_HOME' : client === 'claude-code' ? 'CLAUDE_CONFIG_DIR' : 'XDG_CONFIG_HOME']);
@@ -1909,6 +1909,10 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
   // for project-scoped Codex runs on Windows so AI Studio's workspace engine handles safe scoped writes & tests.
   const projectOnly = execution?.projectOnly === true;
   const effectiveCliMode = effectiveCliToolMode(provider, mode, projectOnly);
+  if (execution?.isolatedCodexAccount && (provider !== 'codex' || effectiveCliMode !== 'native_full' || !projectOnly || !workDir
+      || execution.requireResume || execution.resumeSessionId)) {
+    throw new StudioError('HARNESS_DENIED', 'Codex 项目隔离路由不可用，未启动宿主机客户端。');
+  }
   if (execution?.requireIsolatedClaude && (provider !== 'claude-code' || effectiveCliMode !== 'native_full' || !projectOnly || !workDir)) {
     throw new StudioError('HARNESS_DENIED', 'Claude 项目隔离路由已失效，未启动宿主机客户端。');
   }
@@ -1920,6 +1924,7 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
     try {
       const routed = await route.run(provider, {
         system, prompt: mergeFallbackIntoUserEnvelope(user, execution?.resumeFallbackPrompt), model: model.model, effort,
+        ...(execution?.isolatedCodexAccount ? { isolatedCodexAccount: execution.isolatedCodexAccount } : {}),
         workDir, maxTurns: execution?.maxTurns, timeoutMs: cliTimeout, signal: sig,
         // Native sub-agents only on MESH's explicit grant for this run; anything else keeps them off.
         allowNativeSubagents: execution?.allowNativeSubagents === true,
@@ -1927,7 +1932,10 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
       return { ...routed, toolMode: 'native_full' as const, sessionId: null, sessionResumed: false };
     } catch (error) {
       // Refused before anything started: the caller may fall back to MESH platform tools (no native tools on the host).
-      if (error instanceof StudioError && error.code === 'HARNESS_DENIED') throw harnessUnavailable(provider, error.message);
+      if (error instanceof StudioError && error.code === 'HARNESS_DENIED') {
+        if (execution?.isolatedCodexAccount || execution?.requireIsolatedClaude) throw error;
+        throw harnessUnavailable(provider, error.message);
+      }
       // The agent already ran (or was stopped) inside MESH-Probe. Its output must never be read as an "unsupported option"
       // marker, so a timeout, crash or model error ends here instead of starting a second, host-side execution.
       if (error instanceof StudioError && error.code === 'MODEL_CLI') {
@@ -2350,7 +2358,7 @@ export async function completeExternal(model: Model, system: string, user: strin
       const result = await askCli(provider, model, system, user, effort, execution);
       return { ...result, toolMode: result.toolMode ?? effectiveCliToolMode(provider, mode, execution?.projectOnly === true) };
     } catch (error) {
-      if (execution?.requireIsolatedClaude || mode === 'platform' || !(error instanceof StudioError) || error.code !== 'MODEL_CLI'
+      if (execution?.requireIsolatedClaude || execution?.isolatedCodexAccount || mode === 'platform' || !(error instanceof StudioError) || error.code !== 'MODEL_CLI'
           || !/unknown (?:argument|option|tool)|unexpected argument|unrecognized (?:option|tool)|unsupported (?:tool|sandbox)/i.test(error.meta?.detail || '')) throw error;
       const fallback = cliPlatformPrompt(system, user, execution);
       return {

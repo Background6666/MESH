@@ -1,3 +1,4 @@
+import type { CodexProjectBinding } from './types.ts';
 // The one switch external.ts consults before running a CLI agent with native tools in a project-scoped run.
 //
 // Kept free of imports so external.ts and agent-harness.ts do not depend on each other. Nothing is registered by
@@ -14,6 +15,7 @@ export type RoutedHarnessRun = {
   timeoutMs: number;
   signal?: AbortSignal;
   // Codex features.multi_agent; true only when MESH explicitly allowed native sub-agents for this run.
+  isolatedCodexAccount?: CodexProjectBinding;
   allowNativeSubagents?: boolean;
 };
 export type RoutedHarnessResult = { answer: string; input: number | null; output: number | null; cached: number | null };

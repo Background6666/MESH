@@ -1,6 +1,6 @@
 # MESH Desktop Beta
 
-**Windows source preview · v1.8.25-beta.1**
+**Windows source preview · v1.8.26-beta.1**
 
 MESH is a local workspace for coordinating AI agents on Windows. Give a task to one agent or a team, see what each member did, and review the results. If a run stalls, you can pause it, replace a member, or pick it up again after a restart.
 
@@ -26,6 +26,8 @@ Open **Export diagnostic logs** in the project, choose the last five runs or a s
 For Claude Code, open **Accounts → Claude Code → Check isolation (free)**. The Windows Beta defaults to isolation discovery off. If you already provisioned the dedicated [MESH-Probe environment](sandbox/wsl/README.md), set `$env:MESH_BETA_SANDBOX = "wsl:MESH-Probe"` in PowerShell and start the Beta from that shell. The status check uses no model quota. Live evidence requires a separate, explicit subscription test. A Linux result for the same version can grant read-only access on Windows. A different version requires fresh evidence. No WSL distribution or Claude login is installed by this ZIP.
 
 ### Native project tools
+
+For Codex on Windows, choose the ChatGPT subscription you use in MESH-Probe. Sign in separately inside the isolated environment. Run the seven checks under **Accounts** and give the project workspace permission. MESH checks the selected account, plan and workspace before launching and again before applying changes. If the logins differ or the connection is revoked, MESH stops before starting the next call or applying changes. Organization workspaces require a matching stable workspace ID from both clients. If that ID is unavailable, use platform mode. The Windows host remains read-only after a successful cross-platform check. Existing linked conversations continue in platform mode.
 
 For local Claude Code development, use a Git workspace and select workspace permission. MESH checks that Windows and the isolated CLI use the same Claude subscription and organization. The verified Linux build runs on a copy. Install `bubblewrap` and `socat` inside your dedicated MESH-Probe environment before using native shell commands. The Windows host and team runner keep their own grants. Existing linked conversations stay in platform mode.
 

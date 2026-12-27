@@ -2042,3 +2042,134 @@ test('项目原生执行拒绝不匹配账号、API 与未登录状态，ACP 仅
     } finally {setNativeHarnessRoute(null);}
   }
 });
+
+test('Codex 项目订阅逐项匹配账号、工作区及套餐，不接受 API 或无身份来源', async () => {
+  const { sameCodexSubscription } = await import('../src/project-native.ts');
+  const host = {type:'chatgpt', email:'a@example.invalid', planType:'plus', workspaceName:null};
+  const pool = 'codex:' + createHash('sha256').update(host.email).digest('hex').slice(0,24);
+  assert.equal(sameCodexSubscription(pool, host, {...host,email:host.email.toUpperCase()}), true);
+  const team = {...host, planType:'team', workspaceName:'lab'};
+  assert.equal(sameCodexSubscription(pool, team, team), false);
+  assert.equal(sameCodexSubscription(pool, {...team,workspaceId:'one'}, {...team,workspaceId:'two'}), false);
+  assert.equal(sameCodexSubscription(pool, {...team,workspaceId:'one'}, {...team,workspaceId:'one'}), true);
+  assert.equal(sameCodexSubscription('codex:other',host,host), false);
+  for (const diff of [{email:'b@example.invalid'}, {email:''}, {type:'apiKey'}, {workspaceName:'other'}, {planType:'team'}]) {
+    assert.equal(sameCodexSubscription(pool, host, {...host, ...diff}), false);
+    assert.equal(sameCodexSubscription(pool, {...host, ...diff}, host), false);
+  }
+});
+
+test('Codex 项目订阅独立授权，旧缓存须复检，未验证、换号或证据失效不执行', async () => {
+  const { codexProjectGate, withProjectStatus } = await import('../src/project-native.ts');
+  const cap = {provider:'codex', level:'read_only', basis:'probe', probes:allPassed} as import('../src/agent-check.ts').AgentCheck;
+  const {transport,jobs} = fakeTransport({preflight:preflight({codex:{version:'1.2.3',sha256:'bb'}})});
+  let valid = true, verified = 0;
+  const runtime = new HarnessRuntime({transport, evidence:()=>valid ? evidence('1.2.3','bb') : null});
+  const check = codexProjectGate({require:async (p, level)=>{
+    assert.deepEqual(p,['codex']);assert.equal(level,'read_only');return [cap];
+  }},runtime,async account=>{
+    verified++;
+    if (account.pool !== 'ok') throw new StudioError('HARNESS_DENIED','identity');
+  });
+  const selected = {id:'a',pool:'ok',home:'local'};
+  assert.equal(runtime.ready('codex'),false);
+  assert.equal(await check(selected),true);
+  assert.equal(runtime.ready('codex'),true);
+  assert.equal((await withProjectStatus(cap,runtime)).level,'read_only');
+  await assert.rejects(check({...selected,pool:'other'}),{code:'HARNESS_DENIED'});
+  await assert.rejects(check(null),{code:'HARNESS_DENIED'});
+  valid=false;
+  await assert.rejects(check(selected),{code:'HARNESS_DENIED'});
+  assert.equal(runtime.ready('codex'),false);
+  cap.probes=cap.probes.slice(1);
+  await assert.rejects(check(selected),{code:'HARNESS_DENIED'});
+  cap.basis='authorization';cap.level='execute';
+  assert.equal(await check(selected),false);
+  assert.equal(verified,2);
+  assert.equal(jobs.some(j=>j.action==='session'),false);
+});
+
+test('Codex 项目订阅在队列内和写回前重新校验，账号路径和标识不发送到隔离项目', async () => {
+  const dir = project();
+  let identity='ok',switchDuring=false;
+  const {transport,jobs}=fakeTransport({
+    preflight:preflight({codex:{version:'1.2.3',sha256:'bb'}}),
+    session(job){
+      assert.ok(!JSON.stringify(job).includes('private-identity'));
+      if (switchDuring) identity='other';
+      return {exitCode:0,stdout:codexStdout('done'),changed:[{path:'src/result.js',b64:b64('ok')}],unsafe:[],deleted:[]};
+    },
+  });
+  const rt = new HarnessRuntime({transport,evidence:()=>evidence('1.2.3','bb'),verifyCodex:async b=>{
+    if (identity!=='ok'||b.pool!=='private-identity') throw new StudioError('HARNESS_DENIED','identity');
+  }});
+  const input={system:'s',prompt:'p',workDir:dir,model:'default',timeoutMs:30000};
+  const bound={...input,isolatedCodexAccount:{id:'a',pool:'private-identity',home:'private-identity-home'}};
+  try {
+    await assert.rejects(rt.run('codex',input),{code:'HARNESS_DENIED'});
+    identity='other';
+    await assert.rejects(rt.run('codex',bound),{code:'HARNESS_DENIED'});
+    assert.equal(jobs.filter(j=>j.action==='session').length,0);
+    identity='ok';switchDuring=true;
+    await assert.rejects(rt.run('codex',bound),{code:'HARNESS_REVOKED'});
+    assert.equal(existsSync(join(dir,'src/result.js')),false);
+    identity='ok';switchDuring=false;
+    await rt.run('codex',bound);
+    assert.equal(readFileSync(join(dir,'src/result.js'),'utf8'),'ok');
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('Codex 项目订阅排队、断开与撤销，Studio 不得写回或借用其他登录', async () => {
+  const { codexProjectGate, requireConnectedCodex } = await import('../src/project-native.ts');
+  const { createCloudRun } = await import('../src/studio.ts');
+  const dir=project();
+  const studio=new Studio(':memory:', {}, {root:dir,services:{
+    async openLogin() {},
+    async discover(){return {method:'fixture',email:'a@example.invalid',models:[{id:'gpt-6.2-sol',name:'test',efforts:['medium']}]};},
+  }});
+  let resolveStart!:()=>void, release!:()=>void;
+  const started = new Promise<void>(resolve=>{resolveStart=resolve;});
+  const hold = new Promise<void>(resolve=>{release=resolve;});
+  let verified=0;
+  try {
+    const account = await studio.accounts.refresh((await studio.accounts.connect({providerId:'codex',alias:'test'})).id);
+    const binding = studio.accounts.validate({accountId:account.id,modelId:'gpt-6.2-sol',effort:'medium'});
+    const {transport,jobs}=fakeTransport({
+      preflight:preflight({codex:{version:'1.2.3',sha256:'bb'}}),
+      async session(){
+        resolveStart();await hold;
+        return {exitCode:0,stdout:codexStdout('ok'),changed:[{path:'src/result.js',b64:b64('ok')}],unsafe:[],deleted:[]};
+      },
+    });
+    const rt = new HarnessRuntime({transport,evidence:()=>evidence('1.2.3','bb'),verifyCodex:async b=>{
+      verified++;
+      requireConnectedCodex(b,id=>studio.accounts.get(id));
+    }});
+    const selected={id:account.id,pool:account.quotaPoolId,home:'unused'};
+    const host={provider:'codex',level:'read_only',basis:'probe',probes:allPassed} as import('../src/agent-check.ts').AgentCheck;
+    studio.codexProjectGate=codexProjectGate({require:async()=>[host]},rt,rt.verifyCodexBinding.bind(rt));
+    studio.agentGate=async()=>{ throw new StudioError('AGENT_UNVERIFIED','host'); };
+    const model=studio.saveExternal('codex','gpt-6.2-sol','Codex');
+    const p=studio.createProject({name:'Test',goal:'test',general:{name:'Dev',modelId:model.id}});
+    const cloud=createCloudRun(['codex'],2);
+    if (process.platform === 'win32') {
+      setNativeHarnessRoute(rt.route());
+      const ask=(wide:boolean)=>studio.testMember(p.id,studio.members(p.id)[0].id,'run tests',()=>false,cloud,
+        {binding,workDir:dir,allowHostWide:wide,permissionLevel:wide?'full_access':'workspace',toolMode:'native_full'});
+      await assert.rejects(ask(true),{code:'AGENT_UNVERIFIED'});
+      const running = assert.rejects(ask(false),{code:'HARNESS_REVOKED'});
+      await Promise.race([started,running.then(()=>{throw Error('did not reach session');})]);
+      const queued=assert.rejects(rt.verifyCodexBinding(selected),{code:'HARNESS_DENIED'});
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(verified,2);
+      studio.accounts.disconnect(account.id);release();
+      await Promise.all([running,queued]);
+      assert.equal(jobs.filter(j=>j.action==='session').length,1);
+      assert.equal(cloud.spent,1);
+      assert.equal(existsSync(join(dir,'src/result.js')),false);
+    } else {
+      studio.accounts.disconnect(account.id);
+    }
+    await assert.rejects(rt.verifyCodexBinding(selected),{code:'HARNESS_DENIED'});
+  } finally { release();setNativeHarnessRoute(null);studio.close();rmSync(dir,{recursive:true,force:true}); }
+});

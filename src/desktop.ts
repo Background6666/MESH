@@ -1,6 +1,6 @@
 import { inspectSessions, saveSharedNote, startLinkedDevelopment } from './session-board.ts';
 import { accountReadiness } from './account-readiness.ts';
-import { checkClaudeProjectRuntime, localProjectGate, withProjectStatus } from './project-native.ts';
+import { checkClaudeProjectRuntime, checkCodexProjectRuntime, codexProjectGate, requireConnectedCodex, localProjectGate, withProjectStatus } from './project-native.ts';
 import { diagnoseClaudeRuntime } from './agent-diagnostics.ts';
 import { buildDiagnosticExport } from './diagnostic-export.ts';
 import { createServer, request } from 'node:http';
@@ -79,13 +79,20 @@ async function enableHarnessRoute() {
   let sandboxAcp: AcpHarnessRoute | null = null;
   if (distro) {
     const { wslHarnessTransport } = await import('./agent-sandbox-wsl.ts');
+    const lookup = studio.accounts.get.bind(studio.accounts);
     const runtime = new HarnessRuntime({
       transport: wslHarnessTransport(distro),
+      verifyCodex: async (binding, signal) => {
+        requireConnectedCodex(binding, lookup);
+        await checkCodexProjectRuntime(distro, binding, signal);
+        requireConnectedCodex(binding, lookup);
+      },
       verifyClaude: signal => checkClaudeProjectRuntime(distro, signal),
       evidence: provider => agentChecks.probeEvidence(provider),
       audit: receipt => { try { studio.store.event('HARNESS_RECEIPT', receipt); } catch {} },
     });
     harnessRuntime = runtime;
+    studio.codexProjectGate = codexProjectGate(agentChecks, runtime, runtime.verifyCodexBinding.bind(runtime));
     studio.claudeProjectGate = localProjectGate(agentChecks, runtime);
     studio.prepareAcpProject = async (provider, signal) => { await runtime.grant(provider, 'execute', signal); };
     setNativeHarnessRoute(runtime.route());
@@ -2096,6 +2103,7 @@ export function startDesktop(options: {
           setNativeHarnessRoute(null);
           setAcpHarnessRoute(null);
           harnessRuntime = null;
+          studio.codexProjectGate = null;
           studio.claudeProjectGate = null;
           studio.prepareAcpProject = null;
           schedules.stop();

@@ -1007,15 +1007,16 @@ async function checkNativePicker(ui) {
     general: { name: 'Lead', modelId: 'builtin-mock' } });
   await ui.go('/?view=project&project=' + project.id);
   await ui.click('[data-session-hub]');
-  await ui.set('.mesh-session-dialog textarea', 'Board reference 23');
-  await ui.click('.mesh-session-dialog input[type=checkbox]');
-  await ui.click('.mesh-session-dialog button.primary');
+  await ui.set('.mesh-session-dialog[open] textarea', 'Board reference 23');
+  await ui.click('.mesh-session-dialog[open] input[type=checkbox]');
+  await ui.click('.mesh-session-dialog[open] button.primary');
   await until('reference saved', async () => (await api('/api/projects/' + project.id + '/session-hub', {action:'inspect'})).note.text === 'Board reference 23');
-  await ui.click('.mesh-session-dialog .mesh-session-row button');
+  await ui.click('.mesh-session-dialog[open] .mesh-session-row button');
   await ui.click('[data-session-hub]');
-  await ui.wait('.mesh-session-dialog textarea');
-  assert.equal(await ui.evaluate('document.querySelector(".mesh-session-dialog textarea").value'), 'Board reference 23');
-  await ui.click('.mesh-session-dialog .mesh-session-row button');
+  // A closed dialog can stay in the DOM until its asynchronous close event. Only inspect the reopened dialog.
+  await ui.wait('.mesh-session-dialog[open] textarea');
+  assert.equal(await ui.evaluate('document.querySelector(".mesh-session-dialog[open] textarea").value'), 'Board reference 23');
+  await ui.click('.mesh-session-dialog[open] .mesh-session-row button');
   const accounts = [
     { id: randomUUID(), providerId: 'codex', alias: '备用', model: 'codex-fixture' },
     { id: randomUUID(), providerId: 'codex', alias: '有对话的 Codex', model: 'codex-fixture' },

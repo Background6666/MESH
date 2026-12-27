@@ -1,3 +1,4 @@
+import type { CodexProjectBinding } from './types.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -81,6 +82,7 @@ export class Studio {
   // that would run has no evidence for the level this call needs. Without it nothing is checked (unit tests).
   // Only the desktop installs this gate. It requires both host read access and a live project grant.
   prepareAcpProject: ((provider: string, signal?: AbortSignal) => Promise<void>) | null = null;
+  codexProjectGate: ((binding: CodexProjectBinding | null, signal?: AbortSignal) => Promise<boolean>) | null = null;
   claudeProjectGate: ((signal?: AbortSignal) => Promise<void>) | null = null;
   agentGate: ((provider: string, need: 'execute' | 'read_only') => Promise<void>) | null = null;
 
@@ -567,6 +569,7 @@ export class Studio {
         throw new StudioError('BACKUP_COST_LIMIT', '该备用连接已改为按量账号，请先设置本轮费用上限。');
       }
     }
+    let codexPlatform = false;
     if (this.agentGate) {
       // A connected account is not evidence. The program that would run must be detected for this version and
       // environment: its own tools with write access need "execute", everything else at least "read_only".
@@ -578,6 +581,16 @@ export class Studio {
           && meta?.workDir && !meta.requireResume && !meta.resumeSessionId) {
         await this.claudeProjectGate(meta.signal);
         execution.requireIsolatedClaude = true;
+      } else if (write && provider === 'codex' && this.codexProjectGate && meta?.allowHostWide !== true && meta?.workDir) {
+        const selected = account?.providerId === 'codex' && account.billingType === 'subscription' && execution.codexHome
+          ? {id: account.id, pool: account.quotaPoolId, home: execution.codexHome} : null;
+        if (meta.requireResume || meta.resumeSessionId) {
+          await this.agentGate(provider, 'read_only');
+          codexPlatform = true;
+        } else if (await this.codexProjectGate(selected, meta.signal)) {
+          if (!selected) throw new StudioError('HARNESS_DENIED', '请选择已授权的 Codex 账号。');
+          execution.isolatedCodexAccount = selected;
+        } else codexPlatform = true;
       } else {
         await this.agentGate(provider, write ? 'execute' : 'read_only');
         if (write && isHarnessProvider(provider) && meta?.workDir && meta.allowHostWide !== true) {
@@ -593,7 +606,10 @@ export class Studio {
       const project = this.project(projectId);
       const member = this.member(projectId, memberId);
       const configured = connectedModel ?? this.model(member.modelId);
-      if (execution.requireIsolatedClaude && configured.provider !== 'claude-code') {
+      const currentAccount = execution.isolatedCodexAccount && account ? this.accounts.get(account.id) : null;
+      if ((execution.requireIsolatedClaude && configured.provider !== 'claude-code')
+          || (execution.isolatedCodexAccount && (configured.provider !== 'codex' || currentAccount?.status !== 'connected'
+            || currentAccount.billingType !== 'subscription' || currentAccount.quotaPoolId !== execution.isolatedCodexAccount.pool))) {
         throw new StudioError('AGENT_UNVERIFIED', '执行模型在授权期间改变，已停止。');
       }
       const model = meta?.maxAllowedOutput === undefined ? configured
@@ -625,6 +641,7 @@ export class Studio {
     execution.toolMode = resolveToolMode(model.provider, {
       level: meta?.permissionLevel ?? 'read_only', custom: meta?.customPolicy ?? null,
     }, meta?.toolMode);
+    if (codexPlatform) execution.toolMode = 'platform';
     if (meta?.allowNativeSubagents !== undefined) execution.allowNativeSubagents = meta.allowNativeSubagents;
     if (meta?.maxTurns !== undefined) execution.maxTurns = meta.maxTurns;
     if (meta?.maxAllowedOutput !== undefined) execution.maxOutputTokens = model.maxOutput;
@@ -673,7 +690,7 @@ export class Studio {
           || (code === 'MODEL_CLI' && /temporar|timed? out|interrupted|broken pipe|no output|tool.*failed|工具.*失败/i.test(error instanceof Error ? error.message : '')));
         const canRetryExternal = external && (code === 'MODEL_BUSY' || cliTransient) && (!cloud || cloud.unlimited || cloud.remaining > 0);
         // A resumed session may already have stored the prompt when its receipt was lost.
-        if (!execution.requireResume && !execution.requireIsolatedClaude && meta?.costLimitUsd == null && attempt === 1 && (external ? canRetryExternal : retryable) && onRetry?.() !== false) {
+        if (!execution.requireResume && !execution.requireIsolatedClaude && !execution.isolatedCodexAccount && meta?.costLimitUsd == null && attempt === 1 && (external ? canRetryExternal : retryable) && onRetry?.() !== false) {
           let reserved = !external;
           if (external) {
             try {

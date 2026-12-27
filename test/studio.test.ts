@@ -12172,7 +12172,7 @@ test('v1.8.3 本地运行与对话按检测证据放行 Agent：已连接不等�
   }
 
   // Workflow: the refused primary hands over to a backup with evidence; with no backup the run stops and says why.
-  for (const withBackup of [true, false]) {
+  for (const [withBackup, auto, exhausted] of [[true,false,false], [false,false,false], [false,true,false], [true,false,true]]) {
     const dir = mkdtempSync(join(tmpdir(), 'mesh-agent-gate-'));
     const workDir = join(dir, 'work');
     mkdirSync(workDir);
@@ -12191,7 +12191,7 @@ test('v1.8.3 本地运行与对话按检测证据放行 Agent：已连接不等�
         async discover(provider) {
           return { method: 'fixture', models: [{ id: provider === 'codex' ? 'gpt-6.2-sol' : provider === 'claude-code' ? 'claude-opus-5-5' : 'gemini-4-neon', name: 'fixture', efforts: ['medium'] }] };
         },
-        async quota(provider) { return { provider, checkedAt: new Date().toISOString(), source: 'official', available: true, resetAt: null, windows: [] }; },
+        async quota(provider) { return { provider, checkedAt: new Date().toISOString(), source: 'official', available: !(exhausted && provider === 'codex'), resetAt: null, windows: [] }; },
       },
     });
     const gateCalls: string[] = [];
@@ -12212,7 +12212,9 @@ test('v1.8.3 本地运行与对话按检测证据放行 Agent：已连接不等�
       const primary = studio.accounts.validate({ accountId: claude.id, modelId: 'claude-opus-5-5', effort: 'medium' });
       const backup = studio.accounts.validate({ accountId: codex.id, modelId: 'gpt-6.2-sol', effort: 'medium' });
       studio.accounts.bind(general.id, primary, withBackup ? { ...backup, autoSwitchOnQuota: true, costLimitUsd: null } : null);
-      studio.store.setAutoFallbackAccounts(project.id, false);
+      // No eligible fallback must retain the primary refusal, even with automatic fallback enabled.
+      studio.store.setAutoFallbackAccounts(project.id, auto);
+      if (auto) studio.accounts.disconnect(codex.id);
       const workflow = new Workflow(studio);
       const runId = workflow.start(project.id, '把 notes.txt 改成 new', undefined, undefined, {
         autoWorktree: false, permissionLevel: 'workspace', toolMode: 'platform', executionMode: 'fast_direct',
@@ -12221,7 +12223,7 @@ test('v1.8.3 本地运行与对话按检测证据放行 Agent：已连接不等�
       assert.equal(primaryCalls.length, 0, '没有证据的 Agent 一次也不能被调用');
       assert.ok(gateCalls.includes('claude-code:read_only'), gateCalls.join(','));
       const events = snap.events.filter(event => event.run_id === runId);
-      if (withBackup) {
+      if (withBackup && !exhausted) {
         assert.equal(run.state, 'APPROVED', JSON.stringify(events.slice(-5)));
         assert.equal(readFileSync(join(workDir, 'notes.txt'), 'utf8'), 'new');
         assert.ok(events.some(event => /拒绝调用/.test(event.text)), '切换原因必须写明拒绝');

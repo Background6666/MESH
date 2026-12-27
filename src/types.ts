@@ -189,6 +189,7 @@ export type RunWorktree = {
 
 export type SessionCumulativeUsage = { input: number; output: number; cached: number };
 export type Model = ModelSettings & { id: string };
+export type CodexProjectBinding = { id: string; pool: string; home: string };
 export type ModelExecution = {
   baseUrl?: string;
   manualModels?: string[];
@@ -202,6 +203,7 @@ export type ModelExecution = {
   maxTurns?: number;
   maxOutputTokens?: number;
   projectOnly?: boolean;
+  isolatedCodexAccount?: CodexProjectBinding;
   requireIsolatedClaude?: boolean;
   persistSession?: boolean;
   resumeSessionId?: string | null;

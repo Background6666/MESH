@@ -4977,6 +4977,7 @@ export class Workflow {
         const dynRes = await tryDynamicUnassignedFallback(prev, lastReason, triedAccountIds, triedQuotaPools);
         if (dynRes) return dynRes;
         const lastIsQuota = lastError instanceof StudioError && lastError.code === 'MODEL_QUOTA';
+        if (initialError && initialError.code !== 'MODEL_QUOTA' && (!lastError || lastIsQuota)) throw initialError;
         if (exhaustedQuotaCandidates.length > 0 && (lastIsQuota || !lastError || initialError?.code === 'MODEL_QUOTA')) {
           const chosen = pickCanonicalQuotaReset(exhaustedQuotaCandidates)!;
           throw new StudioError('MODEL_QUOTA', '主账号和备用账号的额度均已用尽。', {
@@ -4986,6 +4987,7 @@ export class Workflow {
           });
         }
         if (lastError) throw lastError;
+        if (initialError) throw initialError;
         throw new StudioError('MODEL_QUOTA', '主账号和备用账号的额度均已用尽。');
       };
 

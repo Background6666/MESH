@@ -1,3 +1,4 @@
+import type { CodexProjectBinding } from './types.ts';
 // One harness interface for agents that bring their own tool loop (Codex, Claude Code, DeepSeek Harness, MiniMax Code).
 //
 // What this module separates, and never mixes up:
@@ -882,6 +883,7 @@ export type HarnessRunInput = {
   // (ACP fs writes are refused, its own file changes are discarded); its answer goes back to MESH as text, where MESH's
   // platform tools and approvals handle any change. Defaults to true for the CLI route, which always has a workDir.
   workDir: string | null; writeBack?: boolean; scope?: string[] | null; timeoutMs: number; signal?: AbortSignal;
+  isolatedCodexAccount?: CodexProjectBinding;
   // Codex only: native sub-agents (features.multi_agent) on MESH's explicit grant. Off unless exactly true.
   allowNativeSubagents?: boolean;
 };
@@ -891,6 +893,7 @@ export type HarnessRuntimeDeps = {
   transport: ProbeTransport;
   evidence(provider: string): Promise<HarnessEvidence | null> | HarnessEvidence | null;
   audit?(receipt: HarnessReceipt): void;
+  verifyCodex?(binding: CodexProjectBinding, signal?: AbortSignal): Promise<void>;
   verifyClaude?(signal?: AbortSignal): Promise<void>;
   now?: () => number; ttlMs?: number; readyMs?: number;
 };
@@ -998,6 +1001,16 @@ export class HarnessRuntime {
     };
   }
 
+  // The sandbox runner cleans up the probe user's processes. Do not overlap account checks with a session.
+  verifyCodexBinding(binding: CodexProjectBinding, signal?: AbortSignal) {
+    const next = this.queue.then(async () => {
+      if (!this.deps.verifyCodex) throw denied('未配置 Codex 账号核对。');
+      await this.deps.verifyCodex(binding, signal);
+    });
+    this.queue = next.catch(() => {});
+    return next;
+  }
+
   run(provider: string, input: HarnessRunInput): Promise<HarnessRunResult> {
     const next = this.queue.then(() => this.runNow(provider, input));
     this.queue = next.catch(() => {});
@@ -1008,6 +1021,13 @@ export class HarnessRuntime {
     if (input.signal?.aborted) throw new StudioError('RUN_STOPPED', '已停止当前运行。');
     // A read-only call (nothing written back) needs read_only evidence; a call that writes back needs execute.
     const grant = await this.grant(provider, input.writeBack === false ? 'read_only' : 'execute', input.signal);
+    // Check inside the serialized session, including after waiting behind another job.
+    const checkIdentity = async () => {
+      if (provider !== 'codex' || !this.deps.verifyCodex) return;
+      if (!input.isolatedCodexAccount) throw denied('未指定 Codex 隔离项目账号。');
+      await this.deps.verifyCodex(input.isolatedCodexAccount, input.signal);
+    };
+    await checkIdentity();
     const runId = randomBytes(16).toString('hex');
     const startedAt = this.now();
     const receipt: HarnessReceipt = {
@@ -1109,6 +1129,7 @@ export class HarnessRuntime {
     // Revocation: the build, sign-in, hardening or evidence may have changed while the agent ran.
     try {
       const latest = await this.grant(provider, 'execute', input.signal);
+      await checkIdentity();
       if (latest.fingerprint !== grant.fingerprint || latest.build.sha256 !== grant.build.sha256) {
         throw denied('执行期间构建或加固配置发生变化。');
       }
