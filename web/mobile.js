@@ -3062,10 +3062,17 @@ function openCreateScheduleSheet(pid) {
 }
 
 function renderSchedulesTab(container) {
+  // Refreshes can finish between editing the title and tapping Add. Keep the existing form
+  // (including its submit handler) and defer the redraw while a field has focus.
+  const previousForm = $('#reminder-form', container);
+  if (previousForm?.contains(document.activeElement) && isEditingInTab()) {
+    state.pendingTabRender = true;
+    return;
+  }
   const pid = state.activeProjectId;
   if (!pid) {
     container.innerHTML = remindersCardHtml() + '<div class="empty-state">请先选择一个项目。</div>';
-    bindReminderControls(container);
+    bindReminderControls(container, previousForm);
     return;
   }
   const items = state.schedules.get(pid) || [];
@@ -3112,7 +3119,7 @@ function renderSchedulesTab(container) {
     </div>
     ${listHtml}
   `;
-  bindReminderControls(container);
+  bindReminderControls(container, previousForm);
 
   $('#create-schedule-btn', container)?.addEventListener('click', () => openCreateScheduleSheet(pid));
 
@@ -3236,19 +3243,25 @@ function remindersCardHtml() {
   </article>`;
 }
 
-function bindReminderControls(container) {
-  const form = $('#reminder-form', container);
+function bindReminderControls(container, previousForm) {
+  const form = previousForm ? null : $('#reminder-form', container);
+  if (previousForm) $('#reminder-form', container).replaceWith(previousForm);
   form?.addEventListener('submit', async event => {
     event.preventDefault();
+    const button = form.querySelector('button[type=submit]');
+    if (button.disabled) return;
     const data = new FormData(form);
+    button.disabled = true;
     try {
       await apiFetch('/api/reminders', { method: 'POST', body: { title: String(data.get('title') || ''), minutes: Number(data.get('minutes')) } });
+      const current = new FormData(form);
+      if (current.get('title') === data.get('title') && current.get('minutes') === data.get('minutes')) form.reset();
       showToast('已添加提醒，电脑上也能看到。');
       await loadReminders();
       renderCurrentTab();
     } catch (err) {
       if (err.status !== 401) showToast(err.message || '添加提醒失败。', true);
-    }
+    } finally { button.disabled = false; }
   });
   for (const btn of $$('[data-reminder-act]', container)) {
     btn.addEventListener('click', async () => {

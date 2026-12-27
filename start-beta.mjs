@@ -7,6 +7,8 @@ const root = dirname(fileURLToPath(import.meta.url));
 const home = resolve(process.env.MESH_BETA_HOME || join(dirname(root), basename(root) + '.local'));
 const port = Number(process.env.MESH_BETA_PORT ?? '41942');
 const rel = relative(root, home);
+// The portable preview only uses the dedicated distro after an explicit opt-in.
+const sandbox = process.env.MESH_BETA_SANDBOX === 'wsl:MESH-Probe' ? 'wsl:MESH-Probe' : 'off';
 
 if (Number(process.versions.node.split('.')[0]) < 24) throw Error('MESH Beta 需要 Node.js 24 或更新版本。');
 if (!Number.isInteger(port) || port < 1024 || port > 65534 || [41841,41842,41843].includes(port)) {
@@ -25,7 +27,7 @@ Object.assign(process.env, {
   AI_STUDIO_SKILLS_DIR: join(home, 'skills'),
   MESH_SKILL_LIBRARY_DIR: join(home, 'skill-library'),
   MESH_URL: 'http://127.0.0.1:' + port,
-  MESH_AGENT_SANDBOX: 'off',
+  MESH_AGENT_SANDBOX: sandbox,
   MESH_AUTODETECT: '0',
   MESH_DISABLE_AUTOMATIONS: '1',
 });

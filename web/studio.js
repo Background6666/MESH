@@ -1,3 +1,5 @@
+import { chooseDiscussionMember, importFromFile, inspectAccount, showSessionHub } from './session-hub.js';
+import { showDiagnostics, showClaudeRuntimeCheck } from './diagnostic-report.js';
 import {
   ADD_ACCOUNT_PRESETS,
   AGENT_CATALOG,
@@ -2172,6 +2174,8 @@ function renderWizardView() {
                   ${st.groups.map(g => `<option value="${esc(g.id)}" ${g.id === w.groupId ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}
                 </select>
               </div>
+              ${adapter.demo?'':`<div class="wiz-native-session-controls"><button class="btn sm" type="button" data-import-project-note="1">${getLocale()==='en'?'Import conversation history':'导入对话历史'}</button>
+                 ${w.importedNote?`<span class="field-hint">${esc(w.importedNote.title)} · ${w.importedNote.text.length}</span><button type="button" class="btn xs" data-remove-import="1">${getLocale()==='en'?'Remove':'移除'}</button>`:''}</div>`}
               <textarea class="textarea-input wiz-goal-textarea" id="wizProjectGoal" rows="3" maxlength="300" placeholder="${esc(t('wizard.goalPlaceholder'))}">${esc(w.projectGoal)}</textarea>
               <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
                 <input class="text-input" id="wizWorkspaceDir" style="flex:1" maxlength="400" placeholder="${esc(t('wizard.wsPlaceholder'))}" value="${esc(w.workspaceDir || '')}" ${w.nativeSession ? 'readonly' : ''}>
@@ -2205,10 +2209,11 @@ function renderWizardView() {
                     <button type="button" class="btn sm" data-wiz-native-session-alt="${esc(item.accountId)}">${esc(t('nativePicker.alternative', { account: wizardSessionAccountLabel(adapter.getAccount(item.accountId)), count: item.count }))}</button>`).join('')}
                   </div>` : ''}
                   ${selected ? `<div class="wiz-native-session-controls">
+                    <button type="button" class="btn sm" data-add-discussion-member="1" ${w.members.length>=3?'disabled':''}>${getLocale()==='en'?'Invite another model':'邀请其他模型'}</button>
                     <button type="button" class="btn sm" data-wiz-add-gemini="1" ${w.members.length >= 3 || w.members.some(member => member.providerId === 'gemini-api') ? 'disabled' : ''}>添加 Gemini API</button>
                     <span class="field-hint">${w.members.some(member => member.providerId === 'gemini-api') ? 'Gemini 已加入小组。' : '使用独立 Gemini API 账号。'}</span>
                   </div>` : ''}
-                  ${w.members.length && selected ? '<p class="field-hint">对话小组可讨论、对齐分工并汇报结果，文件操作暂限只读。</p>' : ''}
+                  ${w.members.length && selected ? '<p class="field-hint">默认只读讨论。接入两场订阅原对话后，可在项目「会话与记忆」中授权隔离开发。</p>' : ''}
                   ${w.nativeSessionCandidates.length ? `<div class="wiz-native-session-list">${w.nativeSessionCandidates.map(item => `<button type="button" class="wiz-native-session-item" ${selectedSessions.some(session => session.sessionId === item.sessionId && session.provider === item.provider) ? 'disabled' : ''} data-wiz-native-session="${esc(item.sessionId)}">
                     <strong>${esc(item.title)}</strong><small>${esc(item.cwd || 'Antigravity · 可续聊')} · ${esc(new Date(item.updatedAt).toLocaleString())}</small>
                   </button>`).join('')}</div>` : ''}
@@ -4816,6 +4821,8 @@ function renderProjectView() {
           </div>
           <div class="project-top-actions">
             ${localDirectorButton()}
+            ${adapter.demo?'':`<button class="btn sm" type="button" data-session-hub="${esc(proj.id)}">${getLocale()==='en'?'Sessions & memory':'会话与记忆'}</button>`}
+            ${adapter.demo ? '' : `<button class="btn sm" type="button" data-diagnostics="${esc(proj.id)}" aria-haspopup="dialog">${getLocale() === 'en' ? 'Export diagnostic logs' : '导出诊断日志'}</button>`}
             <button type="button" class="btn sm ghost top-ws-btn" data-open-workspace-modal="${esc(proj.id)}" title="${esc(proj.workspaceDir ? t('topbar.workspaceCurrentTip', { dir: proj.workspaceDir }) : t('topbar.workspaceBindTip'))}">📁 ${proj.workspaceDir ? esc(shortFolderName(proj.workspaceDir)) : esc(t('topbar.workspaceBind'))}</button>
             <button type="button" class="btn sm ghost project-config-trigger ${ui.popover?.kind === 'project_config' && ui.popover.projectId === proj.id ? 'active' : ''}" data-open-project-config="${esc(proj.id)}" aria-haspopup="menu" aria-expanded="${ui.popover?.kind === 'project_config' && ui.popover.projectId === proj.id ? 'true' : 'false'}" title="${getLocale() === 'en' ? 'Project settings: Auto-staffing, Rules, Schedules & Cross-project' : '项目配置：自动增员、项目规则、定时任务与跨项目协作'}">
               <span>⚙ ${getLocale() === 'en' ? 'Project' : '项目配置'}</span>
@@ -6431,6 +6438,7 @@ function openConnectModal(defaultTab = '', picker = undefined) {
       <strong style="font-size:13px">${esc(activeProv ? t('modal.connect.providerAccountsCount', { provider: activeProv.name, count: filteredAccounts.length }) : t('modal.connect.allAccountsCount', { count: filteredAccounts.length }))}</strong>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         ${adapter.demo ? '' : `<button type="button" class="btn sm" data-auto-detect-accts="1">${esc(t('btn.detectAccounts'))}</button>`}
+        ${!adapter.demo && activeTab === 'claude-code' ? `<button type="button" class="btn sm" data-claude-runtime-check="1" aria-haspopup="dialog">${getLocale() === 'en' ? 'Check isolation (free)' : '检查隔离环境（免费）'}</button>` : ''}
         ${activeTab !== 'mock'
           ? (activeProv
             ? `<button type="button" class="btn primary sm" data-start-connect-provider="${esc(activeProv.id)}">${esc(t('btn.connectProvider', { provider: activeProv.name }))}${modeSuffix()}</button>`
@@ -6476,7 +6484,8 @@ function openConnectModal(defaultTab = '', picker = undefined) {
                   ? `<button type="button" class="btn primary xs" data-reauth-acct="${esc(acc.id)}">${esc(t('btn.reconnect'))}${modeSuffix()}</button>
                      <button type="button" class="btn danger xs" data-delete-acct="${esc(acc.id)}">${esc(t('btn.delete'))}</button>`
                   : `<button type="button" class="btn xs" data-reauth-acct="${esc(acc.id)}">${esc(t('btn.reauthorize'))}${modeSuffix()}</button>
-                     ${adapter.demo ? '' : `<button type="button" class="btn xs" data-refresh-acct="${esc(acc.id)}">${esc(t('btn.refreshModels'))}</button>
+                     ${adapter.demo ? '' : `<button type="button" class="btn xs" data-readiness="${esc(acc.id)}">${getLocale()==='en'?'Check sign-in & sessions':'检查登录与对话'}</button>
+                       <button type="button" class="btn xs" data-refresh-acct="${esc(acc.id)}">${esc(t('btn.refreshModels'))}</button>
                        ${acc.providerId === 'antigravity' && ['connected', 'quota_exhausted'].includes(acc.status) ? `<button type="button" class="btn xs" data-probe-acp="${esc(acc.id)}" ${acpProbe?.state === 'probing' ? 'disabled' : ''}>${esc(acpProbe?.state === 'probing' ? t('accounts.acpProbing') : t('accounts.acpProbe'))}</button>` : ''}
                        <button type="button" class="btn xs" data-google-avatar="${esc(acc.id)}">${esc(t('btn.authorizeAvatar'))}</button>
                        ${googleAvatarFallbacks.has(acc.id) ? `<button type="button" class="btn xs" data-copy-login-url="${esc(googleAvatarFallbacks.get(acc.id))}">${esc(t('btn.copySignIn'))}</button>` : ''}`}
@@ -8873,6 +8882,44 @@ async function handleClick(event) {
     return notify('已创建绑定主备账号的示例项目，点击上方按钮即可模拟额度耗尽接力！');
   }
 
+  if (btn.dataset.readiness) return inspectAccount(adapter,btn.dataset.readiness);
+  if (btn.dataset.claudeRuntimeCheck) return showClaudeRuntimeCheck(adapter);
+  if (btn.dataset.diagnostics) {
+    const project = adapter.getProject(btn.dataset.diagnostics);
+    if (project) return showDiagnostics(adapter, project);
+  }
+  if (btn.dataset.sessionHub) {
+    const pid=btn.dataset.sessionHub;
+    return showSessionHub(adapter,pid,async runId=>{
+      await adapter.refresh(false);
+      openProject(pid,{runId,tab:'output'});
+    });
+  }
+  if (btn.dataset.importProjectNote && ui.wizard) {
+    syncWizardStep2Inputs();
+    const wizard=ui.wizard;
+    return importFromFile(async note=>{
+      if(ui.wizard!==wizard)return;
+      wizard.importedNote=note;
+      if(!wizard.projectName.trim())wizard.projectName=note.title.slice(0,60);
+      render();
+    });
+  }
+  if (btn.dataset.removeImport && ui.wizard) {
+    syncWizardStep2Inputs();ui.wizard.importedNote=null;return render();
+  }
+  if (btn.dataset.addDiscussionMember && ui.wizard?.nativeSession) {
+    const wizard=ui.wizard;
+    if(wizard.members.length>=3)return;
+    return chooseDiscussionMember(adapter,(account,model)=>{
+      if(ui.wizard!==wizard||wizard.members.length>=3)return;
+      const member={tempId:'discussion-'+crypto.randomUUID(),baseRole:'PARTICIPANT',displayName:(model.name||model.id).slice(0,40),
+        responsibility:'根据项目共享资料参与小组讨论',providerId:account.providerId,accountId:account.id,modelId:model.id,effort:defaultEffortFor(model),leaderId:'',backups:[]};
+      wizard.members.push(member);
+      wizard.expandedMemberId=member.tempId;
+      render();
+    });
+  }
   // Wizard Controls
   if (btn.dataset.wizardCancel) { ui.wizard = null; return openHome(); }
   if (btn.dataset.wizAddGemini && ui.wizard?.nativeSession) {
@@ -10901,6 +10948,12 @@ async function handleSubmit(event) {
       userNote: $('#setupAccNote')?.value,
     });
     ui.connectFlow = null;
+    if (!adapter.demo && account?.id) {
+      void adapter.accountReadiness(account.id).then(r=>{
+        if(['missing','mismatch','unknown'].includes(r.login)) notify(r.detail);
+        else if(r.sessionCount!=null) notify((getLocale()==='en'?'Sessions found · ':'已检测到本机对话 · ')+r.sessionCount+(r.sessionCount===100?'+':''));
+      }).catch(()=>notify(getLocale()==='en'?'Check the connection in Accounts.':'请到账号中心检查登录与对话。'));
+    }
     if (ui.accountPicker && account) {
       const pk = ui.accountPicker;
       const target = findWizardTarget(pk.prefixKey);

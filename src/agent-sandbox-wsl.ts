@@ -16,7 +16,7 @@ import { dirname, join } from 'node:path';
 import { claudePrintArgs, nativeCliTools, parseCodexOutput } from './external.ts';
 import { parseFileDirectives, resolveSafeWorkspacePath, teamFileProtocol } from './workspace.ts';
 import { acpProbeDriver, HARNESS_SPECS, harnessEnv, lineQueue, sandboxVersionLabel } from './agent-harness.ts';
-import type { ProbeTransport } from './agent-harness.ts';
+import type { ProbeTransport, SandboxBuild } from './agent-harness.ts';
 import type { ProbeFixture, ProbeObservation, SandboxDriver } from './agent-check.ts';
 import { StudioError } from './types.ts';
 
@@ -125,6 +125,25 @@ function acceptedWrites(text: string, files: Record<string, string>) {
   } finally { rmSync(mirror, { recursive: true, force: true }); }
 }
 
+// Shared by status checks and the CLI driver. This only reads preflight metadata, never starts a probe.
+export async function inspectCliPreflight(transport: Pick<ProbeTransport, 'call' | 'runnerHash'>, provider: string) {
+  const report = await transport.call({ action: 'preflight' }, 90_000);
+  if (typeof report.runner === 'string' && report.runner !== transport.runnerHash) return { state: 'runner_mismatch' } as const;
+  if (report.ok === false) return { state: 'hardening_failed' } as const;
+  if (report.ok !== true || !report.runner || report.runner !== transport.runnerHash
+    || typeof report.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(report.fingerprint)
+    || !report.agents || typeof report.agents !== 'object' || Array.isArray(report.agents)) return { state: 'invalid_preflight' } as const;
+  const build = (report.agents as Record<string, SandboxBuild>)[provider];
+  if (!build) return { state: 'not_installed' } as const;
+  if (build.rootOwned !== true) return { state: 'unsafe_build' } as const;
+  if (typeof build.path !== 'string' || !build.path.startsWith('/') || build.platform !== 'linux'
+    || typeof build.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(build.sha256)) return { state: 'invalid_preflight' } as const;
+  // Legacy runners only had signedIn for Claude. Never override an explicit per-provider denial.
+  const signedIn = report.signedInBy === undefined && provider === 'claude-code' ? report.signedIn
+    : (report.signedInBy as Record<string, unknown> | undefined)?.[provider];
+  return { state: 'checked', build, signedIn, fingerprint: report.fingerprint } as const;
+}
+
 export async function wslSandboxDriver(options: { distro: string; provider: string; command?: AgentCommand; timeoutMs?: number }): Promise<SandboxDriver | null> {
   if (!options.command && Object.hasOwn(HARNESS_SPECS, options.provider) && HARNESS_SPECS[options.provider as keyof typeof HARNESS_SPECS].protocol === 'acp') {
     // Same transport, preflight and runner as the harness runtime; the driver re-verifies the build before every probe.
@@ -133,17 +152,15 @@ export async function wslSandboxDriver(options: { distro: string; provider: stri
   }
   const command = options.command ?? commands[options.provider];
   if (!command) return null;
-  let preflight: Record<string, unknown>;
-  try { preflight = await preflightWithRetry(() => runSandbox(options.distro, { action: 'preflight' }, 90_000)); } catch { return null; }
-  const expected = createHash('sha256').update(readFileSync(runnerFile)).digest('hex');
-  const agents = (preflight.agents ?? {}) as Record<string, { path: string; version: string | null; sha256: string | null; platform: string; rootOwned: boolean }>;
-  const build = agents[options.command ? 'claude-code' : options.provider];
-  // signedInBy is per provider; the older runner reported only Claude Code's sign-in as signedIn.
-  const signedInBy = (preflight.signedInBy ?? {}) as Record<string, unknown>;
-  const signedIn = signedInBy[options.provider] === true || (options.provider === 'claude-code' && preflight.signedIn === true);
-  if (preflight.ok !== true || preflight.runner !== expected || !build?.rootOwned || (!options.command && !signedIn)) return null;
+  let transport: ProbeTransport, preflight: Awaited<ReturnType<typeof inspectCliPreflight>>;
+  try {
+    transport = wslHarnessTransport(options.distro);
+    preflight = await inspectCliPreflight(transport, options.command ? 'claude-code' : options.provider);
+  } catch { return null; }
+  if (preflight.state !== 'checked' || (!options.command && preflight.signedIn !== true)) return null;
+  const { build, fingerprint } = preflight;
   return {
-    info: { driver: 'wsl2', version: sandboxVersionLabel(String(preflight.fingerprint)), image: options.distro + ' ubuntu-24.04 runner ' + expected.slice(0, 12),
+    info: { driver: 'wsl2', version: sandboxVersionLabel(fingerprint), image: options.distro + ' ubuntu-24.04 runner ' + transport.runnerHash.slice(0, 12),
       agent: { platform: build.platform, version: build.version, hash: build.sha256 } },
     async run({ fixture, timeoutMs }) {
       const id = randomBytes(16).toString('hex');

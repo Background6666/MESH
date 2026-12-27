@@ -2282,11 +2282,16 @@ function createLiveAdapter(onChange) {
         workspaceDir,
         workMode: workspaceDir && (!draft.nativeSession || !draft.members.length) ? 'work' : 'chat',
         seats,
+        ...(draft.importedNote ? { importedNote: {title:draft.importedNote.title,text:draft.importedNote.text,confirm:true} } : {}),
         ...(draft.nativeSession ? { nativeSession: { provider: draft.nativeSession.provider, accountId: draft.nativeSession.accountId, sessionId: draft.nativeSession.sessionId, takeoverConfirmed: draft.nativeSession.takeoverConfirmed === true } } : {}),
       });
       if (draft.groupId) await prefs('project', { projectId: project.id, groupId: draft.groupId });
       return getProject(project.id);
     },
+    sessionHub: (id,input) => request(endpoint(id) + '/session-hub',input),
+    diagnostics: (id, runId) => request(endpoint(id) + '/diagnostics', runId ? { runId } : {}),
+    claudeRuntimeCheck: () => request('/api/claude-runtime-check', {}),
+    accountReadiness: accountId => request('/api/account-readiness',{accountId}),
     browseNativeSessions: (provider, accountId) => request('/api/provider-sessions?provider=' + encodeURIComponent(provider) + '&accountId=' + encodeURIComponent(accountId)),
     addMemberToProject: (id, item) => post(endpoint(id) + '/members', { ...seat(item), leaderId: item.leaderId || undefined }),
     async updateMemberProfile(id, member, patch) {

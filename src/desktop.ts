@@ -1,3 +1,7 @@
+import { inspectSessions, saveSharedNote, startLinkedDevelopment } from './session-board.ts';
+import { accountReadiness } from './account-readiness.ts';
+import { diagnoseClaudeRuntime } from './agent-diagnostics.ts';
+import { buildDiagnosticExport } from './diagnostic-export.ts';
 import { createServer, request } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { spawn } from 'node:child_process';
@@ -370,6 +374,12 @@ async function resolveBlockerAction(
   }
 
   const { projectId, runId } = active;
+  if (typedAction !== 'stop' && !options.local && workflow.nativeSessionsForProject(projectId).length) {
+    throw new StudioError('MOBILE_HOST_ACCESS_DENIED', '已有 AI 对话须从本机桌面端接续。');
+  }
+  if (typedAction === 'switch_resume' && workflow.nativeSessionsForProject(projectId).length) {
+    throw new StudioError('NATIVE_SESSION_MISMATCH', '已关联原对话，不能换号续跑。');
+  }
   const externalConsent = input.externalConsent as { providers?: unknown; limit?: unknown } | undefined;
   const allowPayg = input.allowPayg === true;
   let result: unknown = null;
@@ -743,6 +753,10 @@ async function createProject(input: Record<string, unknown>) {
     const initial = studio.members(project.id);
     const generalId = initial.find(m => m.role === 'GENERAL_LEADER')!.id;
     if (general.primary) studio.accounts.bind(generalId, general.primary, general.backup, general.backups);
+    if (input.importedNote !== undefined) {
+      if (!input.importedNote || typeof input.importedNote!=='object' || Array.isArray(input.importedNote)) throw new StudioError('INVALID_INPUT','请确认导入内容。');
+      saveSharedNote(studio,project.id,{...(input.importedNote as Record<string,unknown>),revision:''});
+    }
     if (nativeSession) workflow.linkNativeSession(project.id, generalId, nativeSession);
     if (reviewer?.primary) studio.accounts.bind(initial.find(m => m.role === 'REVIEWER')!.id, reviewer.primary, reviewer.backup, reviewer.backups);
     const leaders = new Map<number, string>();
@@ -787,6 +801,9 @@ const assets = new Map([
   ['/gmail-inbox.css', ['gmail-inbox.css', 'text/css; charset=utf-8']],
   ['/studio.css', ['studio.css', 'text/css; charset=utf-8']],
   ['/studio.js', ['studio.js', 'text/javascript; charset=utf-8']],
+  ['/diagnostic-report.js', ['diagnostic-report.js', 'text/javascript; charset=utf-8']],
+  ['/session-hub.js', ['session-hub.js', 'text/javascript; charset=utf-8']],
+  ['/conversation-import.js', ['conversation-import.js', 'text/javascript; charset=utf-8']],
   ['/i18n.js', ['i18n.js', 'text/javascript; charset=utf-8']],
   ['/i18n-boot.js', ['i18n-boot.js', 'text/javascript; charset=utf-8']],
   ['/demo-data.js', ['demo-data.js', 'text/javascript; charset=utf-8']],
@@ -1364,6 +1381,46 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
       }
     } else if (req.method === 'POST') {
       const input = await body(req);
+      // Linked conversations accept remote pause/stop, but continuing work or changing its inputs requires the host.
+      if (!local) {
+        const write = path.match(/^\/api\/(?:mobile\/)?projects\/([a-f0-9-]+)\/(runs(?:\/.*)?|approvals\/.*|dispatch|rules(?:\/.*)?)$/);
+        if (write && !/^runs\/[a-f0-9-]+\/(?:pause|stop)$/.test(write[2]) && workflow.nativeSessionsForProject(write[1]).length) {
+          throw new StudioError('MOBILE_HOST_ACCESS_DENIED', '已有 AI 对话须从本机桌面端接续。');
+        }
+      }
+      if (path === '/api/claude-runtime-check') {
+        if (!local) throw new StudioError('MOBILE_HOST_ACCESS_DENIED', '请在本机检查 Claude Code 隔离环境。');
+        return json(res, await diagnoseClaudeRuntime());
+      }
+      const diagnosticsRoute = path.match(/^\/api\/projects\/([a-f0-9-]+)\/diagnostics$/);
+      if (diagnosticsRoute) {
+        if (!local) throw new StudioError('MOBILE_HOST_ACCESS_DENIED', '仅允许在桌面端导出诊断日志。');
+        if (input.runId != null && (typeof input.runId !== 'string' || !/^[a-f0-9-]{36}$/.test(input.runId))) {
+          throw new StudioError('INVALID_INPUT', '请选择有效轮次。');
+        }
+        const report = buildDiagnosticExport(studio, diagnosticsRoute[1], input.runId ?? undefined);
+        res.setHeader('Cache-Control', 'no-store');
+        return json(res, report);
+      }
+      if (path === '/api/account-readiness') {
+        if(!local) throw new StudioError('MOBILE_HOST_ACCESS_DENIED','请在本机检查账号。');
+        return json(res,await accountReadiness(studio,String(input.accountId||''),{probe:true}));
+      }
+      const boardRoute=path.match(/^\/api\/projects\/([a-f0-9-]+)\/session-hub$/);
+      if(boardRoute){
+        if(!local)throw new StudioError('MOBILE_HOST_ACCESS_DENIED','请在本机管理原会话和共享资料。');
+        const projectId=boardRoute[1];
+        if(input.action==='inspect')return json(res,await inspectSessions(studio,workflow,projectId));
+        workflow.assertProjectIdle(projectId);
+        if(input.action==='save')return json(res,saveSharedNote(studio,projectId,input));
+        if(input.action==='develop'){
+          const info=await inspectSessions(studio,workflow,projectId);
+          if(!info.canDevelop)throw new StudioError('NATIVE_SESSION_MISMATCH','请检查两场原对话是否仍能读取、账号是否已登录且没有备用账号。');
+          if (input.revision!==info.note.revision) throw new StudioError('STALE_NOTE','共享资料已经变更，请重新打开。');
+          return json(res,startLinkedDevelopment(studio,workflow,projectId,input),202);
+        }
+        throw new StudioError('INVALID_INPUT','请选择有效的对话操作。');
+      }
       if (path === '/api/recommendations') {
         if (!roles.some(role => role === input.role)) throw new StudioError('INVALID_INPUT', '请选择需要推荐模型的角色。');
         const accounts = Array.isArray(input.accounts) ? input.accounts : await Promise.all(
@@ -1567,7 +1624,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
         return json(res, await studio.accounts.refresh(account[1]));
       }
       if (path === '/api/projects') {
-        if (!local && (input.nativeSession || (Array.isArray(input.seats) && input.seats.some(seat => seat?.nativeSession)))) {
+        if (!local && (input.importedNote !== undefined || input.nativeSession || (Array.isArray(input.seats) && input.seats.some(seat => seat?.nativeSession)))) {
           throw new StudioError('MOBILE_HOST_ACCESS_DENIED', '只能在本机桌面端连接已有对话。');
         }
         return json(res, await createProject(input), 201);

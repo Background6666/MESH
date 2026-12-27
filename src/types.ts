@@ -64,6 +64,8 @@ export type RunOptions = {
   /** Internal runner entry only. The public desktop API does not deserialize this. */
   teamFileScope?: { taskId: string; paths: string[] };
   sessionTargetMemberId?: string;
+  /** Only set by the explicit desktop session-development action. */
+  sessionDevelopment?: boolean;
   untrustedTrigger?: boolean;
   autoWorktree?: boolean;
   executionMode?: ExecutionMode;

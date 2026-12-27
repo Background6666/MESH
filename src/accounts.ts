@@ -98,6 +98,29 @@ function maskedEmail(value: string) {
   return at > 0 ? value.slice(0, 1) + '***' + value.slice(at) : '';
 }
 
+// Existing connections can have a provider-scoped email digest, a shared
+// Windows login, or just a user-editable mask. A matching mask is not proof.
+export function compareLoginEmail(account: Account, value: unknown): 'matched' | 'mismatch' | 'unverified' {
+  if (typeof value !== 'string' || !/^[^\s@]+@[^\s@]+$/.test(value.trim())) return 'unverified';
+  const email = value.trim().toLowerCase();
+  const prefix = account.providerId + ':';
+  if (account.quotaPoolId.startsWith(prefix) && /^[a-f0-9]{24}$/.test(account.quotaPoolId.slice(prefix.length))) {
+    return account.quotaPoolId === prefix + hash(email) ? 'matched' : 'mismatch';
+  }
+  const mask = account.maskedEmail?.toLowerCase();
+  return mask && /^.\*{3}@/.test(mask) && mask !== maskedEmail(email) ? 'mismatch' : 'unverified';
+}
+
+async function codexIdentity(dir: string) {
+  const auth = JSON.parse(await readFile(join(dir, 'auth.json'), 'utf8'));
+  const tokens = auth?.tokens;
+  const payload = typeof tokens?.id_token === 'string' ? tokens.id_token.split('.')[1] : null;
+  const claims = payload ? JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) : null;
+  const key = typeof claims?.sub === 'string' && claims.sub && typeof tokens?.account_id === 'string' && tokens.account_id
+    ? JSON.stringify([claims.sub, tokens.account_id]) : null;
+  return { key, email: claims?.email, apiKeyOnly: !!auth?.OPENAI_API_KEY && !tokens };
+}
+
 export function changeSecret(value: string, decrypt = false): Promise<string> {
   if (process.platform !== 'win32') throw new StudioError('SECRET_STORE', '此预览使用 Windows 凭据加密。');
   const method = decrypt ? 'Unprotect' : 'Protect';
@@ -265,17 +288,26 @@ export class Accounts {
     return { apiKey, ...account.apiConfig };
   }
 
+  hasApiCredential(account: Account): boolean {
+    return isBillingApi(account.providerId) && (this.secrets.has(account.id) || !!this.store.db.prepare(
+      "SELECT 1 FROM account_connections WHERE id=? AND length(trim(credential))>0").get(account.id));
+  }
+
+  async codexLoginMatch(account: Account): Promise<ReturnType<typeof compareLoginEmail> | 'missing' | 'unknown'> {
+    if (account.providerId !== 'codex') throw new StudioError('INVALID_PROVIDER', '请选择 Codex 连接。');
+    try {
+      const profile = await codexIdentity(this.home(account.id));
+      return profile.apiKeyOnly ? 'mismatch' : compareLoginEmail(account, profile.email);
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unknown';
+    }
+  }
+
   async codexSessionHomes(account: Account) {
     const home = this.home(account.id);
-    const homes = [...new Set([home, ...this.localCodexCandidateHomes(), ...(process.env.CODEX_HOME ? [process.env.CODEX_HOME] : [])].map(dir => resolve(dir)))];
-    const identity = async (dir: string) => {
-      try {
-        const { tokens } = JSON.parse(await readFile(join(dir, 'auth.json'), 'utf8'));
-        const { sub } = JSON.parse(Buffer.from(tokens.id_token.split('.')[1], 'base64url').toString('utf8'));
-        return typeof sub === 'string' && sub && typeof tokens.account_id === 'string' && tokens.account_id
-          ? JSON.stringify([sub, tokens.account_id]) : null;
-      } catch { return null; }
-    };
+    const envHome = !this.services.codexLocalHomes && process.env.CODEX_HOME;
+    const homes = [...new Set([home, ...this.localCodexCandidateHomes(), ...(envHome ? [envHome] : [])].map(dir => resolve(dir)))];
+    const identity = async (dir: string) => (await codexIdentity(dir).catch(() => null))?.key;
     const selected = await identity(home);
     if (!selected) return [home];
     const matches = await Promise.all(homes.slice(1).map(async dir => await identity(dir) === selected ? dir : null));

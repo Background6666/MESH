@@ -726,6 +726,7 @@ function parseCodex(output: string, fileReply = false): ModelResponse {
     const event = parseJson(line);
     const item = asObject(event.item);
     if (event.type === 'thread.started' && typeof event.thread_id === 'string' && event.thread_id.trim()) {
+      if (sessionId && sessionId !== event.thread_id.trim()) throw new StudioError('MODEL_SESSION_RESUME','Codex 在同一响应中返回不同会话编号，已停止。');
       sessionId = event.thread_id.trim();
     }
     if (event.type === 'item.completed' && item.type === 'agent_message' && (item.phase == null || item.phase === 'final_answer') && typeof item.text === 'string') answer = item.text;
@@ -1697,12 +1698,16 @@ export async function openCodexAccountLogin(codexHome: string, authorized?: () =
 export function createAgyStreamParser() {
   let pending = '';
   let conversationId = '';
+  let conflicting = false;
   let result: Json | undefined;
 
   function consume(line: string) {
     let event: Json;
     try { event = asObject(JSON.parse(line)); } catch { return; }
-    if (event.event === 'init' && typeof event.conversation_id === 'string') conversationId = event.conversation_id;
+    if (event.event === 'init' && typeof event.conversation_id === 'string' && event.conversation_id.trim()) {
+      if (conversationId && conversationId !== event.conversation_id.trim()) conflicting=true;
+      conversationId = event.conversation_id.trim();
+    }
     if (event.event === 'result' && typeof asObject(event.result).status === 'string') result = asObject(event.result);
   }
 
@@ -1715,7 +1720,12 @@ export function createAgyStreamParser() {
     finish(): Json {
       if (pending.trim()) consume(pending);
       if (!result) throw new StudioError('MODEL_RESPONSE', 'Antigravity 流结束，未收到最终结果。');
-      return { conversation_id: conversationId, ...result };
+      const finalId = typeof result.conversation_id==='string' ? result.conversation_id.trim() : '';
+      if (conflicting || (conversationId && finalId && finalId!==conversationId)
+        || (result.conversation_id!=null && typeof result.conversation_id!=='string')) {
+        throw new StudioError('MODEL_SESSION_RESUME','Antigravity 的会话编号不一致，未接收答复。');
+      }
+      return { ...result, conversation_id: finalId || conversationId };
     },
   };
 }
@@ -1942,10 +1952,11 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
     'MODEL_BUSY', 'MODEL_TIMEOUT', 'MODEL_CONNECTION', 'MODEL_NOT_FOUND',
   ]);
   const resumeFailure = (err?: unknown) => {
+    if (err instanceof StudioError && err.code==='MODEL_SESSION_RESUME') return err;
     const detail = err instanceof StudioError
       ? (typeof err.meta?.detail === 'string' && err.meta.detail.trim() ? err.meta.detail.trim() : err.message)
       : err instanceof Error ? err.message : '';
-    const suffix = detail ? `（${detail.slice(0, 180)}）` : '';
+    const suffix = detail ? `（${provider} · ${detail.slice(0, 180)}）` : `（${provider} 未获得可用的原会话编号，请检查账号和历史记录。）`;
     return new StudioError('MODEL_SESSION_RESUME', `无法恢复所选的原生对话，本次请求已停止。${suffix}`, {
       provider,
       ...(detail ? { detail } : {}),
@@ -1988,7 +1999,7 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
             sig,
           );
           const parsed = parseCodex(resumedOutput, fileReply);
-          if (resumeRequired && parsed.sessionId !== resumeId) throw resumeFailure();
+          if (resumeRequired && parsed.sessionId !== resumeId) throw resumeFailure(new Error(parsed.sessionId?'返回了另一场对话，已阻止串话。':'未收到原会话编号。'));
           return { ...parsed, sessionId: parsed.sessionId ?? resumeId, sessionResumed: true, toolMode: effectiveCliMode };
         } catch (resumeErr) {
           if (resumeErr instanceof StudioError && resumePassthroughCodes.has(resumeErr.code)) {
@@ -2108,7 +2119,7 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
       const convId = typeof response.conversation_id === 'string' ? response.conversation_id.trim() : '';
       if (resumeRequired) {
         if (response.status !== 'SUCCESS') throw cliFailure(String(response.error || ''), 'antigravity');
-        if (!convId || convId !== execution?.resumeSessionId) throw resumeFailure();
+        if (!convId || convId !== execution?.resumeSessionId) throw resumeFailure(new Error(convId?'返回了另一场对话，已阻止串话。':'未收到原会话编号。'));
         return { ...parseAgyAnswer(response), sessionId: convId, sessionResumed: true, toolMode: 'platform' as const };
       }
       if (/^[a-f0-9-]{8,64}$/i.test(convId)) {
@@ -2132,7 +2143,7 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
           ...(model.model === 'default' ? [] : ['--model', model.model]),
         ], cwd, cliTimeout, user, undefined, sig);
         const parsed = parseClaude(resumedOut);
-        if (resumeRequired && parsed.sessionId !== resumeClaudeId) throw resumeFailure();
+        if (resumeRequired && parsed.sessionId !== resumeClaudeId) throw resumeFailure(new Error(parsed.sessionId?'返回了另一场对话，已阻止串话。':'未收到原会话编号。'));
         return { ...parsed, sessionId: parsed.sessionId ?? resumeClaudeId, sessionResumed: true };
       } catch (resumeErr) {
         if (resumeErr instanceof StudioError && resumePassthroughCodes.has(resumeErr.code)) {

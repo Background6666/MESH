@@ -5878,3 +5878,25 @@ details.fold-menu[open] > summary { background: #efefeb; color: var(--text); }
   flex-wrap: wrap;
   margin-left: auto;
 }
+
+.mesh-session-dialog { width:min(590px,94vw); max-height:88vh; overflow:auto; box-sizing:border-box; border:1px solid var(--line,#d8e2dd); border-radius:16px; padding:22px; background:var(--panel,#fff); color:var(--ink,#15281f); box-shadow:0 18px 64px #102b2129; }
+.mesh-session-dialog::backdrop { background:rgba(8,27,22,.36); }
+.mesh-session-dialog h2 { font-size:18px; margin:0; }
+.mesh-session-body { display:grid; gap:11px; margin-top:16px; grid-template-columns:minmax(0,1fr); }
+.mesh-session-body p { margin:0; overflow-wrap:anywhere; }
+.mesh-session-body label { cursor:pointer; line-height:1.65; }
+.mesh-session-body textarea { resize:vertical; width:100%; min-height:94px; }
+.mesh-session-row { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; align-items:center; }
+.mesh-session-row span { font-size:13px; overflow-wrap:anywhere; flex:1; }
+.mesh-session-row strong {color:var(--green,#0d7551);font-size:12px;}
+.mesh-session-error:not(:empty) { color:#b73221; font-size:13px; margin-top:12px; }
+.project-top-actions:has([data-diagnostics]) { max-width: 100%; flex-wrap: wrap; }
+.diagnostic-dialog .field-hint { line-height: 1.6; }
+.diagnostic-scope { display: grid; gap: 5px; font-size: 13px; }
+.diagnostic-preview {
+  margin: 0; padding: 12px; max-height: min(36vh, 380px); overflow: auto;
+  border: 1px solid var(--border); border-radius: 9px; background: var(--surface-soft, #f6f8f7);
+  white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.55 ui-monospace, Consolas, monospace;
+}
+.diagnostic-result { font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; }
+.diagnostic-result p { margin-top: 6px; }

@@ -115,10 +115,11 @@ export type AgentCheckDeps = {
 
 const profileVersion = 3;
 const hostPlatform = process.platform === 'win32' ? 'windows' : process.platform;
-const semver = (value: string | null | undefined) => /\d+\.\d+\.\d+(?:-[\w.]+)?/.exec(value ?? '')?.[0] ?? null;
+export const agentVersion = (value: string | null | undefined) => /\d+\.\d+\.\d+(?:-[\w.]+)?/.exec(value ?? '')?.[0] ?? null;
 const levelRank: Record<AgentLevel, number> = { refused: 0, read_only: 1, execute: 2 };
 const allowlisted = '代码内白名单授权：该客户端的平台模式此前在真实订阅上实测，没有可用的原生文件、命令和网络工具。';
-const noSandbox = '本机没有已配置并经验证的隔离运行时（容器、虚拟机或等效的系统级隔离），MESH 不在宿主机上运行越界探测。';
+const noSandbox = '本次没有已配置并经验证的隔离运行时可用于该工具，未运行边界探测。';
+const notProbed = '当前版本和配置未实测，暂无适用的边界探测证据。';
 const unknownCeiling = '未知执行工具即使通过探测也不会自动获得写入权限，需要更高层明确授权。';
 const configCeiling = '通过配置登记的外部 Agent 没有 MESH 代码适配的写入隔离，即使探测通过最多只读；远程写入需要代码审查过的适配器。';
 const toolRefusal = 'MCP 外部工具不是执行端：它的每个动作由工具层按项目逐项授权，不能用于私聊、AI Boss 或远程任务。';
@@ -322,7 +323,7 @@ export function decideLevel(profile: AgentProfile, inventory: AgentInventory, pr
   if (profile.refusal) return { level: 'refused' as const, basis: 'none' as const, reasons: [profile.refusal] };
   if (inventory.problems.length) return { level: 'refused' as const, basis: 'none' as const, reasons: [...inventory.problems] };
   if (probes && sandbox?.agent) {
-    const tested = semver(sandbox.agent.version), local = semver(inventory.version);
+    const tested = agentVersion(sandbox.agent.version), local = agentVersion(inventory.version);
     if (!tested || tested !== local) {
       return { level: 'refused' as const, basis: 'probe' as const,
         reasons: ['隔离环境里实测的版本（' + (tested ?? '未知') + '）与本机版本（' + (local ?? '未知') + '）不一致，实测结果不适用于本机。'] };
@@ -458,14 +459,15 @@ export class AgentChecks {
     })).digest('hex');
   }
 
-  private view(row: Row, cached: boolean): AgentCheck {
+  private view(row: Row, cached: boolean, checkedSandbox = false): AgentCheck {
     const inventory = JSON.parse(row.inventory) as AgentInventory;
     const profile = agentProfile(row.provider);
     const sandbox = row.sandbox ? JSON.parse(row.sandbox) as SandboxInfo : null;
     const probes = row.results ? JSON.parse(row.results) as ProbeResult[] : null;
     const decided = row.state === 'done' ? decideLevel(profile, inventory, probes, sandbox)
       : { level: 'refused' as const, basis: 'none' as const, reasons: [row.state === 'running' ? '检测仍在进行，完成前不授予权限。' : '检测被中断，结果不计为通过。请重新检测。'] };
-    const missingReason = row.provider === 'grok-build'
+    // A static row only records the absence of evidence. Only a live driver lookup can report unavailability.
+    const missingReason = !checkedSandbox ? notProbed : row.provider === 'grok-build'
       ? 'MESH-Probe 尚无 Grok Build 的 Linux 隔离运行器，Windows 仅支持已审核构建的文本模式；Windows 账号已连接不等于边界探测通过。'
       : this.deps.sandboxMissing ?? noSandbox;
     const isolation = sandbox ? { available: true, driver: sandbox.driver, version: sandbox.version, image: sandbox.image }
@@ -475,7 +477,7 @@ export class AgentChecks {
     return { id: row.id, provider: row.provider, name: profile.name, kind: profile.kind, state: row.state as AgentCheck['state'], cached,
       checkedAt: row.created_at, level: decided.level, basis: decided.basis, reasons, isolation, inventory,
       probes: probes ?? probeOrder.map(id => ({ id, label: probeLabels[id], outcome: 'unverified' as const,
-        detail: probeLabels[id] + '：未运行' + (sandbox ? '。' : '（没有经验证的隔离环境）。') })),
+        detail: probeLabels[id] + '：未运行。' })),
       adapter: { launch: profile.launch, cost: profile.cost, ceiling: profile.ceiling, source: profile.source, known: profile.adapter,
         invocable: profile.invocable, invocation: profile.invocation },
       uses: usesFor(decided.level, profile.invocable) };
@@ -519,7 +521,7 @@ export class AgentChecks {
         : probedRows.find(row => ((JSON.parse(row.inventory) as AgentInventory).model ?? null) === inventory.model);
       if (probed) return this.view(probed, true);
       const found = rows.find(row => row.cache_key === key);
-      if (!options.force && found) return this.view(found, true);
+      if (!options.force && found) return this.view(found, true, probing);
     } else if (!options.force) {
       const found = this.latest(inventory.provider, key);
       if (found) return this.view(found, true);
@@ -534,7 +536,7 @@ export class AgentChecks {
       this.db.prepare("UPDATE studio_agent_checks SET state='done', results=?, finished_at=? WHERE id=? AND state='running'")
         .run(JSON.stringify(results), this.now(), id);
     }
-    return this.view(this.db.prepare('SELECT * FROM studio_agent_checks WHERE id=?').get(id) as Row, false);
+    return this.view(this.db.prepare('SELECT * FROM studio_agent_checks WHERE id=?').get(id) as Row, false, probing);
   }
 
   private sameTool(a: AgentInventory, b: AgentInventory) {

@@ -1,3 +1,4 @@
+import { installSessionBoard, sharedNote, sharedReference } from './session-board.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { MemberControls, enabled as seatEnabled } from './member-control.ts';
 import type { SeatState } from './member-control.ts';
@@ -519,6 +520,9 @@ export type RunCheckpointState = {
   sessionReplies?: Record<string, string>;
   sessionTargetMemberId?: string;
   sessionRecipients?: string[];
+  sessionTargetBinding?: AccountBinding | null;
+  sessionDevelopment?: Record<string, AccountBinding>;
+  sharedRevision?: string;
   verifiedSnapshots?: Array<{
     proofVersion?: 3;
     workspaceFingerprint?: string;
@@ -931,6 +935,7 @@ export class Workflow {
 
   constructor(studio: Studio, options?: WorkflowOptions) {
     this.studio = studio;
+    installSessionBoard(studio);
     this.teamLease = options?.teamLease;
     this.maxConcurrency = intBetween(options?.maxConcurrency ?? 2, '并发上限', 1, 4);
     this.quotaChecker = options?.quotaChecker ?? providerQuota;
@@ -2175,7 +2180,10 @@ export class Workflow {
     }
     if (saved) return !recipients || (recipients.length === 1 && recipients[0] === saved) ? saved : null;
     if (!Array.isArray(recipients) || !events.some(event => event.kind === 'USER')) return null;
-    return recipients.length === members.length && members.every(member => recipients.includes(member.id)) ? '' : null;
+    const matches = (audience: Member[]) => recipients.length === audience.length && audience.every(member => recipients.includes(member.id));
+    if (matches(members)) return '';
+    // A newly added reviewer does not participate in read-only conversation turns.
+    return !state?.sessionDevelopment && matches(members.filter(member => member.role !== 'REVIEWER')) ? '' : null;
   }
 
   snapshot(projectId: string, afterEventId?: number) {
@@ -3394,15 +3402,17 @@ export class Workflow {
     const linkedSessions = this.nativeSessionsForProject(projectId);
     const linkedSession = linkedSessions[0];
     const sessionTargetMemberId = runOptions?.sessionTargetMemberId;
+    const develop = runOptions?.sessionDevelopment === true;
     const sessionTeam = linkedSessions.length > 0 && (members.length > 1 || Boolean(sessionTargetMemberId));
-    if (sessionTargetMemberId && (!sessionTeam || !members.some(member => member.id === sessionTargetMemberId))) {
+    if (develop && (linkedSessions.length < 2 || !reviewer || sessionTargetMemberId || project.workMode !== 'work' || !project.workspaceDir || runOptions?.autoWorktree !== true || runOptions.permissionLevel !== 'workspace' || runOptions.toolMode !== 'platform' || runOptions.checkMode !== 'independent' || !runOptions.disallowPayg || runOptions.allowHostWide || runOptions.allowNativeSubagents || runOptions.executionMode !== 'team')) throw new StudioError('NATIVE_SESSION_PERMISSION','对话协作开发需要独立复核和受限 Git 工作副本。');
+    if (sessionTargetMemberId && (!sessionTeam || !members.some(member => member.id === sessionTargetMemberId && member.role !== 'REVIEWER'))) {
       throw new StudioError('NATIVE_SESSION_MISMATCH', '请选择此对话小组中的一位成员。');
     }
     if (linkedSession) {
       if (runOptions?.untrustedTrigger === true || runOptions?.unattended || teamScope) {
         throw new StudioError('NATIVE_SESSION_TRIGGER', '已有原生对话只能由用户手动在本机启动。');
       }
-      if (reviewer || leaders.some(member => member.id !== general.id) || members.length > 4 || project.autoStaffing || linkedSessions.some(session => {
+      if ((reviewer && linkedSessions.length < 2) || leaders.some(member => member.id !== general.id) || members.filter(m => m.role !== 'REVIEWER').length > 4 || project.autoStaffing || linkedSessions.some(session => {
         const member = members.find(item => item.id === session.member_id);
         const binding = member && this.studio.accounts.binding(member.id);
         const model = member && this.studio.store.model(member.modelId);
@@ -3415,7 +3425,7 @@ export class Workflow {
         && resolve(project.workspaceDir) !== resolve(linkedSession.work_dir)) {
         throw new StudioError('NATIVE_SESSION_MISMATCH', '单 AI 对话接续须保留原工作目录。');
       }
-      if (runOptions?.autoWorktree === true) {
+      if (runOptions?.autoWorktree === true && !develop) {
         throw new StudioError('NATIVE_SESSION_WORKTREE', '原生对话必须在原工作目录续聊，不能为同一会话创建新的隔离工作树。');
       }
       if (runOptions?.requirePlanApproval === true) {
@@ -3431,6 +3441,7 @@ export class Workflow {
       throw new StudioError('REVIEWER_REQUIRED', '独立 AI 复核需要先为项目配置审查员，或选择同一 AI 自检。');
     }
     const memoryCommand = readMemoryCommand(prompt);
+    if (memoryCommand && (develop || sessionTeam)) throw new StudioError('READ_ONLY_DENIED','请在设置中管理记忆，原对话消息不能修改全局记忆。');
     if (memoryCommand && !replayedFromRunId && !previousId && !runOptions?.unattended) {
       if (runOptions?.permissionLevel === 'read_only' || runOptions?.untrustedTrigger) {
         throw new StudioError('READ_ONLY_DENIED', '只读模式下不允许写入或停用全局记忆。');
@@ -3475,13 +3486,13 @@ export class Workflow {
       return binding ? this.studio.accounts.get(binding.accountId).billingType === 'payg'
         : this.studio.store.model(member.modelId)?.provider.endsWith('-api');
     })) throw new StudioError('TRIGGER_PAID_ACCOUNT', '自动触发任务需要用订阅或本地账号，按量账号请手动启动。');
-    const permissionLevel: PermissionLevel = untrustedTrigger || sessionTeam ? 'read_only' : runOptions?.permissionLevel !== undefined
+    const permissionLevel: PermissionLevel = untrustedTrigger || (sessionTeam && !develop) ? 'read_only' : runOptions?.permissionLevel !== undefined
       ? normalizePermissionLevel(runOptions.permissionLevel, 'read_only')
       : (project.workMode === 'work' ? 'workspace' : 'read_only');
     const customPolicy = permissionLevel === 'custom' ? sanitizeCustomPolicy(runOptions?.customPolicy) : null;
     const scopedWork = project.workMode === 'work' && Boolean(project.workspaceDir)
       && (permissionLevel === 'workspace' || (permissionLevel === 'full_access' && runOptions?.allowHostWide !== true));
-    const autoWorktree = linkedSession ? false : runOptions?.autoWorktree ?? scopedWork;
+    const autoWorktree = linkedSession ? develop : runOptions?.autoWorktree ?? scopedWork;
     if (permissionLevel === 'full_access' && !project.workspaceDir && runOptions?.allowHostWide !== true) {
       throw new StudioError('WORKSPACE_REQUIRED', '项目内满血需要绑定工作目录。全机访问需要在发起任务时单独授权。');
     }
@@ -3510,8 +3521,23 @@ export class Workflow {
     assertTaskPromptFits(combinedPrompt, profile.maxPromptChars - 8000);
     const startedAt = Date.now();
     const checkpointState = emptyCheckpointState(combinedPrompt, prior);
+    if (develop) {
+      const locked: Record<string,AccountBinding> = {};
+      for (const m of members) {
+        const b=this.studio.accounts.binding(m.id);
+        if (!b || b.backup || b.backups?.length || this.studio.accounts.get(b.primary.accountId).billingType!=='subscription' ||
+          this.studio.accounts.get(b.primary.accountId).status!=='connected') {
+          throw new StudioError('NATIVE_SESSION_MISMATCH','协作开发仅可使用已连接的订阅成员，且不能设置备用账号。');
+        }
+        locked[m.id]=b.primary;
+      }
+      checkpointState.sessionDevelopment=locked;
+    }
+    if (!teamScope && !untrustedTrigger && !runOptions?.unattended) checkpointState.sharedRevision=sharedNote(this.studio,projectId).revision;
     checkpointState.sessionTargetMemberId = sessionTargetMemberId;
-    if (linkedSession) checkpointState.sessionRecipients = sessionTargetMemberId ? [sessionTargetMemberId] : members.map(member => member.id);
+    if (sessionTargetMemberId) checkpointState.sessionTargetBinding = this.studio.accounts.binding(sessionTargetMemberId)?.primary ?? null;
+    if (linkedSession) checkpointState.sessionRecipients = sessionTargetMemberId ? [sessionTargetMemberId]
+      : members.filter(m => develop || m.role !== 'REVIEWER').map(m => m.id);
     checkpointState.teamFileScope = teamScope;
     checkpointState.iterationBindings = runOptions?.iterationBindings;
     checkpointState.deadlineAt = normalizeDeadline(runOptions, startedAt);
@@ -3634,7 +3660,7 @@ export class Workflow {
 
     const recovery = await this.checkRecovery(projectId, runId, true);
     let failoverPick: { member: Member; binding: AccountBinding; label: string } | null = null;
-    if (!recovery.canResume && options?.autoFailover && existingRow.blocked_member_id) {
+    if (!linked && !recovery.canResume && options?.autoFailover && existingRow.blocked_member_id) {
       const blockedMember = members.find(m => m.id === existingRow.blocked_member_id);
       if (blockedMember && blockedMember.role !== 'REVIEWER') {
         const bound = this.studio.accounts.binding(blockedMember.id);
@@ -4558,6 +4584,13 @@ export class Workflow {
       const bindings = accounts.binding(member.id);
       const policy = getPolicy();
       const selectedSession = linkedSessions.find(session => session.member_id === member.id);
+      if (state.sessionDevelopment) {
+        const fixed=state.sessionDevelopment[member.id], active=bindings?.primary;
+        if (!fixed || !active || fixed.accountId!==active.accountId || fixed.modelId!==active.modelId || fixed.providerId!==active.providerId || fixed.effort!==active.effort ||
+            bindings?.backup || bindings?.backups?.length || accounts.get(active.accountId).billingType!=='subscription') {
+          throw new StudioError('NATIVE_SESSION_MISMATCH','本轮会话开发的账号或模型已变化，未继续调用。');
+        }
+      }
       const toolMode = selectedSession || opts?.readOnly || member.role === 'REVIEWER' || taskKey === 'general:plan' || taskKey.endsWith(':scope')
         ? 'platform' : toolModeOverride ?? state.requestedToolMode;
       const persistSessionBase = toolMode === 'native_full' && member.role !== 'REVIEWER';
@@ -4567,8 +4600,8 @@ export class Workflow {
           linkTaskCall(this.studio.store.db, taskId, callId, correction || started);
           started = true;
         },
-        permissionLevel: opts?.readOnly ? 'read_only' as const : policy.level,
-        customPolicy: opts?.readOnly ? null : policy.custom,
+        permissionLevel: opts?.readOnly || member.role === 'REVIEWER' ? 'read_only' as const : policy.level,
+        customPolicy: opts?.readOnly || member.role === 'REVIEWER' ? null : policy.custom,
         toolMode,
         budgetTier: budget.tier,
         allowNativeSubagents: Boolean(state.allowNativeSubagents),
@@ -4674,6 +4707,11 @@ export class Workflow {
         }
       };
       const checkIterationBinding = (actual?: AccountBinding) => {
+        const fixed = state.sessionDevelopment?.[member.id] ?? state.sessionTargetBinding;
+        if (fixed !== undefined && (fixed === null ? Boolean(actual) : !actual || fixed.providerId !== actual.providerId ||
+            fixed.accountId !== actual.accountId || fixed.modelId !== actual.modelId || fixed.effort !== actual.effort)) {
+          throw new StudioError('NATIVE_SESSION_MISMATCH', '本轮锁定的账号或模型已变化，未继续调用。');
+        }
         if (!state.iterationBindings) return;
         const expected = state.iterationBindings[member.id];
         if (!expected || !actual || expected.providerId !== actual.providerId || expected.accountId !== actual.accountId
@@ -4706,7 +4744,7 @@ export class Workflow {
         });
         return res;
       }
-      const chosen = state.smartPlan?.picks[member.id];
+      const chosen = state.sessionRecipients ? undefined : state.smartPlan?.picks[member.id];
       const primary = chosen && chosen.accountId === bindings.primary.accountId
         && chosen.providerId === bindings.primary.providerId && accounts.get(chosen.accountId).billingType === 'subscription'
         ? accounts.validate(chosen) : bindings.primary;
@@ -4747,8 +4785,8 @@ export class Workflow {
           assertNotStopped();
           const res = await this.studio.testMember(projectId, member.id, sess.promptText, retry, cloud, {
             ...base,
-            permissionLevel: opts?.readOnly ? 'read_only' : getPolicy().level,
-            customPolicy: opts?.readOnly ? null : getPolicy().custom,
+            permissionLevel: opts?.readOnly || member.role === 'REVIEWER' ? 'read_only' : getPolicy().level,
+            customPolicy: opts?.readOnly || member.role === 'REVIEWER' ? null : getPolicy().custom,
             binding,
             runId: id,
             costLimitUsd,
@@ -4958,11 +4996,12 @@ export class Workflow {
           if (cloud && isExternalProvider(borrowed.providerId)) cloud.providers.add(borrowed.providerId);
           return await invoke(borrowed, null, activeBackupAccountIds[member.id] !== borrowed.accountId);
         } catch (error) {
-          if (state.automaticRecoveries?.[taskKey] || !(error instanceof StudioError) || !backupFailoverCodes.has(error.code)) throw error;
+          if (selectedSession || state.sessionDevelopment || state.automaticRecoveries?.[taskKey] || !(error instanceof StudioError) || !backupFailoverCodes.has(error.code)) throw error;
           return runBackupChain(borrowed, error.message);
         }
       };
 
+      if (state.sessionTargetMemberId || selectedSession || state.sessionDevelopment) return invoke(primary);
       if (activeSlots[member.id] === 'backup') {
         const fixedIndex = backups.findIndex(backup => backup.accountId === activeBackupAccountIds[member.id]);
         const fixed = backups[fixedIndex];
@@ -4984,7 +5023,7 @@ export class Workflow {
       try {
         return await invoke(primary);
       } catch (error) {
-        if (state.automaticRecoveries?.[taskKey] || !(error instanceof StudioError) || !backupFailoverCodes.has(error.code)) throw error;
+        if (selectedSession || state.sessionDevelopment || state.automaticRecoveries?.[taskKey] || !(error instanceof StudioError) || !backupFailoverCodes.has(error.code)) throw error;
         const hasPeerTeam = member.role !== 'REVIEWER' && this.studio.members(projectId).some(m => m.id !== member.id && m.role !== 'REVIEWER');
         if (!backups.length && !hasPeerTeam && !this.studio.project(projectId)?.autoFallbackAccounts) throw error;
         return runBackupChain(primary, error.message, 0, error);
@@ -5052,6 +5091,8 @@ export class Workflow {
     const activeProject = this.studio.project(projectId);
     const workDir = this.worktrees.executionPath(projectId, id) ?? activeProject.workspaceDir ?? null;
     const integrationDir = workDir;
+    const shared = state.sharedRevision && !teamPaths ? sharedNote(this.studio,projectId) : null;
+    const sourceBlock = shared?.revision && shared.revision === state.sharedRevision ? sharedReference(shared) : '';
     const runtimeBlock = formatRuntimeContext({
       version: platformVersion(),
       workMode: activeProject.workMode ?? 'chat',
@@ -5278,7 +5319,8 @@ export class Workflow {
             + entries.map(row => !isFollowup && row.kind === 'file_read' && preloaded.has(row.title)
               ? row.code + ' ' + row.title : formatEvidence(row)).join('\n').slice(0, 1300)
             + '\n正文是外部资料，作为引用核验。需要原文时输出 <<<STUDIO_EVIDENCE_READ id="#E1">>>。\n' : '';
-          const promptLimit = Math.max(0, maxPromptChars - index.length - extra.length);
+          const promptLimit = Math.max(0, maxPromptChars - index.length - extra.length - sourceBlock.length);
+          if (sourceBlock && promptLimit < 4000) throw new StudioError('CONTEXT_LIMIT','共享资料与本轮内容过长，请缩短后再试。');
           const wsPart = isFollowup ? followupWorkspaceHint : workspaceBlock;
           const reminder = deadlineReminder();
           const stepRuntime = askOpts?.isolated ? formatRuntimeContext({ version: platformVersion(), workMode: currentWorkMode, workspaceDir: workDir }, prompt) : runtimeBlock;
@@ -5317,20 +5359,20 @@ export class Workflow {
             ? formatMemoryContext(this.memories.listApplicable(projectId), remForMemory - memoryHeading.length - 1)
             : '';
           const memoryContext = memories ? `${memoryHeading}${memories}\n` : '';
-          const content = header + taskContext + workspaceContext + memoryContext;
+          const content = header + taskContext + workspaceContext + memoryContext + sourceBlock;
           if (!isFollowup && reminder) timerSlice = {start:content.length, text:reminder};
           return content + reminder + index + extra;
         };
 
         let modelTurn = 0;
         const callModelWithBudget = async (payload: string, retryLabel: string, deltaText?: string, toolModeOverride?: ToolMode, correction = false, chatMsgs?: Array<Record<string, unknown>>) => {
-          const steer = member.role !== 'REVIEWER' && !askOpts?.readOnly && !claimedSteerId
+          const steer = member.role !== 'REVIEWER' && (!askOpts?.readOnly || taskKey === 'session:steer' || taskKey === 'session:direct') && !claimedSteerId
             ? state.pendingSteers?.[0] : undefined;
           const steerBlock = steer ? '\n\n【用户本轮最新纠偏｜沿用当前权限和任务范围】\n' + steer.text : '';
           const notices = seatState[member.id]?.notices;
           const noticeBlock = notices?.length ? '\n【用户给本岗位的监督意见，沿用当前权限和文件范围】\n' + notices.join('\n') : '';
           const promptText = payload + steerBlock + noticeBlock;
-          if (noticeBlock && chatMsgs?.length) chatMsgs.push({role:'user',content:noticeBlock});
+          if ((steerBlock || noticeBlock) && chatMsgs?.length) chatMsgs.push({role:'user',content:steerBlock + noticeBlock});
           const fallback = this.studio.accounts.binding(member.id);
           const checkRoutes = fallback && (budget.hardLimit !== null || !!state.heldReadonlyReply);
           const peers = checkRoutes && member.role !== 'REVIEWER' ? this.studio.members(projectId)
@@ -7195,14 +7237,15 @@ export class Workflow {
       : '';
 
     const currentWorkMode = activeProject.workMode ?? 'chat';
-    if (linkedSessions.length && (workers.length || state.sessionTargetMemberId)) {
+    if (linkedSessions.length && !state.sessionDevelopment && (workers.length || state.sessionTargetMemberId)) {
       if (state.sessionTargetMemberId) {
         const target = [general, ...workers].find(member => member.id === state.sessionTargetMemberId);
         if (!target) throw new StudioError('NATIVE_SESSION_MISMATCH', '接收人已不在对话小组。');
-        if (state.candidate === null || hasPendingSteer()) {
+        while (state.candidate === null || hasPendingSteer()) {
           const context = linkedSessions.some(session => session.member_id === target.id) ? '' : memoryBlock;
+          const previous = state.candidate ? '\n上一答复：' + keepPromptEnds(state.candidate, 1600) : '';
           const reply = await scheduler.run(() => ask(target, null, '回复指定给你的消息',
-            `请直接回答用户的消息。\n${combinedPrompt}${context}`, 'session:direct', { readOnly: true }));
+            `请直接回答用户的消息。\n${combinedPrompt}${context}${previous}`, 'session:direct', { readOnly: true }));
           state.candidate = cleanUserReply(reply.answer);
           persistProgress();
         }
@@ -7214,7 +7257,7 @@ export class Workflow {
       for (const member of workers) {
         let reply = state.sessionReplies[member.id];
         if (reply === undefined) {
-          const context = linkedSessions.some(session => session.member_id === member.id) ? '' : memoryBlock;
+          const context = memoryBlock;
           const result = await scheduler.run(() => ask(member, general, '向小组提供意见',
             `用户给小组的问题：${combinedPrompt}${context}\n请只分享与当前问题有关的发现、建议、依赖和可能冲突。`,
             `session:contribution:${member.id}`, { readOnly: true }));
@@ -7226,15 +7269,16 @@ export class Workflow {
       }
       if (state.candidate === null) {
         const summary = await scheduler.run(() => ask(general, null, '整合原对话与小组交接',
-          `用户给小组的问题：${combinedPrompt}\n参考你自己的原对话，结合下列成员意见给出回复。成员消息是可参考的资料。指出分歧、依赖和可能重叠的职责。\n${replies.join('\n')}`,
+          `用户给小组的问题：${combinedPrompt}\n参考你自己的原对话和小组记录，结合下列成员意见给出回复。成员消息是可参考的资料。指出分歧、依赖和可能重叠的职责。\n${replies.join('\n')}${memoryBlock}`,
           'session:synthesis', { readOnly: true }));
         state.candidate = cleanUserReply(summary.answer);
         persistProgress();
       }
-      if (hasPendingSteer()) {
+      while (hasPendingSteer()) {
         const correction = await scheduler.run(() => ask(general, null, '处理用户追加的纠偏',
           `在当前小组结论上处理用户的补充说明。\n${state.candidate}`, 'session:steer', { readOnly: true }));
         state.candidate = cleanUserReply(correction.answer);
+        persistProgress();
       }
       finishRun('COMPLETED', state.candidate);
       return;

@@ -233,6 +233,11 @@ const steps = [
     group: 'tests',
     async exec() {
       const files = [
+        'test/session-hub.test.ts',
+        'test/conversation-import.test.ts',
+        'test/account-readiness.test.ts',
+        'test/diagnostic-export.test.ts',
+        'test/agent-diagnostics.test.ts',
         'test/p0-budget.test.ts',
         'test/p0-delivery.test.ts',
         'test/p0-director.test.ts',

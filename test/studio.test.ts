@@ -7895,6 +7895,14 @@ test('批次 4：MESH-Core 校验本地模型输出、技能、权限预算与�
     assert.equal(valid.skill, 'verify-release');
     assert.equal(valid.actionable, false);
 
+    selection = { intent: 'review', skill: null };
+    assert.equal((await core.route('查看项目状态', options)).intent, 'status');
+    assert.equal((await core.route('审查状态机代码', options)).intent, 'review');
+    selection = { intent: 'work', skill: null };
+    const query = await core.route('Show project progress', {...options,permission:'workspace'});
+    assert.equal(query.intent,'status');
+    assert.equal(query.permission,'read_only');
+    assert.equal((await core.route('修复进度条', options)).intent,'work');
     selection = { intent: 'answer', skill: null };
     const notification = await core.route('把项目进度发邮件给同事', options);
     assert.equal(notification.intent, 'notify');
@@ -12927,6 +12935,23 @@ test('v1.6.10 手机端远程操控、安全边界、5 类卡点一键处置与�
     assert.equal((await postJson(lan, `/api/mobile/projects/${projA.id}/runs/${runId1}/pause`, {}, mobileHeaders)).status, 200);
     await delay(40);
     codexBehavior = 'normal';
+    // Bind a temporary original to exercise both mobile continuation routes before they touch run state.
+    const withLinkedSession = async (request: () => Promise<Response>) => {
+      const leader = studio.members(projA.id)[0];
+      studio.store.db.prepare('INSERT INTO studio_member_native_sessions(project_id,member_id,provider,model_id,session_id,title,work_dir,linked_at) VALUES(?,?,?,?,?,?,?,?)')
+        .run(projA.id,leader.id,'codex',codexModel.id,randomUUID(),'Test',workDir,new Date().toISOString());
+      try {
+        const blocked = await request();
+        assert.equal((await blocked.json()).code, 'MOBILE_HOST_ACCESS_DENIED');
+      } finally {
+        studio.store.db.prepare('DELETE FROM studio_member_native_sessions WHERE member_id=?').run(leader.id);
+      }
+    };
+    for (const path of [
+      `/api/mobile/projects/${projA.id}/runs/${runId1}/resume`,
+      `/api/projects/${projA.id}/runs/${runId1}/steer`,
+      `/api/projects/${projA.id}/runs/${runId1}/rework`,
+    ]) await withLinkedSession(() => postJson(lan, path, { force: true, text:'remote' }, mobileHeaders));
     const resumeRes = await postJson(lan, `/api/mobile/projects/${projA.id}/runs/${runId1}/resume`, { force: true }, mobileHeaders);
     assert.equal(resumeRes.status, 202, await resumeRes.text());
     await waitProjectIdle(projA.id);
@@ -13001,6 +13026,9 @@ test('v1.6.10 手机端远程操控、安全边界、5 类卡点一键处置与�
       await delay(50);
     }
     assert.ok(quotaBlocker, '应生成 quota_exhausted 卡点');
+    for (const action of ['switch_resume','add_budget']) {
+      await withLinkedSession(() => postJson(lan, `/api/mobile/blockers/${encodeURIComponent(quotaBlocker!.id)}/resolve`, { action }, mobileHeaders));
+    }
 
     // Trying to switch to a PAYG (-api) model without allowPayg must be 403 PAYG_CONFIRM_REQUIRED
     const paygDenied = await postJson(lan, `/api/mobile/blockers/${encodeURIComponent(quotaBlocker.id)}/resolve`, {

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { checkDiagnostics } from './diagnostic-browser.mjs';
 import { checkSupervision, supervisorFixture } from './smoke-supervisor.mjs';
 import { randomUUID } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
@@ -995,6 +996,20 @@ async function checkGeminiAppHandoff(ui) {
 }
 
 async function checkNativePicker(ui) {
+  await checkDiagnostics({ui,api,service,assert});
+  const project = service.studio.createProject({ name: 'Shared project memory', goal: 'Offline fixture',
+    general: { name: 'Lead', modelId: 'builtin-mock' } });
+  await ui.go('/?view=project&project=' + project.id);
+  await ui.click('[data-session-hub]');
+  await ui.set('.mesh-session-dialog textarea', 'Board reference 23');
+  await ui.click('.mesh-session-dialog input[type=checkbox]');
+  await ui.click('.mesh-session-dialog button.primary');
+  await until('reference saved', async () => (await api('/api/projects/' + project.id + '/session-hub', {action:'inspect'})).note.text === 'Board reference 23');
+  await ui.click('.mesh-session-dialog .mesh-session-row button');
+  await ui.click('[data-session-hub]');
+  await ui.wait('.mesh-session-dialog textarea');
+  assert.equal(await ui.evaluate('document.querySelector(".mesh-session-dialog textarea").value'), 'Board reference 23');
+  await ui.click('.mesh-session-dialog .mesh-session-row button');
   const accounts = [
     { id: randomUUID(), providerId: 'codex', alias: '备用', model: 'codex-fixture' },
     { id: randomUUID(), providerId: 'codex', alias: '有对话的 Codex', model: 'codex-fixture' },
@@ -1025,6 +1040,12 @@ async function checkNativePicker(ui) {
     await ui.go('/');
     await ui.click('[data-open-wizard]');
     await ui.set('#wizProjectName', 'Keep the project name');
+    await ui.click('[data-import-project-note]');
+    await ui.set('#conversationImportPaste', 'Project notes from the old conversation.');
+    await ui.click('#conversationImportParse');
+    await ui.wait('#conversationImportPreview');
+    await ui.click('#conversationImportConfirm');
+    await ui.click('[data-remove-import]');
     await ui.set('#wizNativeSessionAccount', accounts[0].id);
     await ui.click('[data-wiz-native-session-browse]');
     await ui.click('[data-wiz-native-session-alt="' + accounts[1].id + '"]');
@@ -1050,6 +1071,9 @@ async function checkNativePicker(ui) {
     await ui.click('[data-wiz-native-session="' + candidates[1].sessionId + '"]');
     const cards = await ui.evaluate('Array.from(document.querySelectorAll(".wiz-native-session-picked-row strong"), node => node.textContent)');
     assert.deepEqual(cards, titles.map((title, index) => `${index + 1}. ${title}`));
+    await ui.click('[data-add-discussion-member]');
+    await ui.wait('.mesh-session-dialog select');
+    await ui.click('.mesh-session-dialog .mesh-session-row button');
     assert.equal(await ui.evaluate('document.querySelector("#wizProjectName").value'), 'Keep the project name');
     await ui.click('#wizNativeSessionTakeoverConfirmed');
     await ui.click('[data-wizard-next]');
@@ -1200,6 +1224,42 @@ async function checkNativeSession(account, primary, ui) {
   await ui.go('/?view=project&project=' + project.id);
   await ui.wait('#composerInput');
   console.log('PASS original Codex CLI session: MESH shows its saved title, resumes the exact ID and recalls the original context.');
+}
+
+async function checkReminderRefresh(ui) {
+  await ui.go('/mobile');
+  await ui.wait('#project-pill');
+  await ui.click('#tab-bar [data-tab="schedules"]');
+  await ui.wait('#reminder-form [name=title]');
+  await delay(500);
+  await ui.evaluate(`(() => {
+    const orig=window.fetch;
+    window.fetch=async (...args)=>{
+      const response=await orig(...args);
+      if(String(args[0]).includes('/api/reminders') && !window.__releaseReminder)
+        await new Promise(resolve=>{window.__releaseReminder=resolve});
+      return response;
+    };
+  })()`);
+  await ui.click('#refresh-btn');
+  await until('pending reminder refresh',()=>ui.evaluate('Boolean(window.__releaseReminder)'));
+  await ui.evaluate('document.querySelector("#reminder-form [name=title]").focus()');
+  await ui.set('#reminder-form [name=title]', 'Refresh test');
+  await ui.set('#reminder-form [name=minutes]', '5');
+  const fields=()=>ui.evaluate('Array.from(document.querySelectorAll("#reminder-form input")).map(el=>el.value)');
+  assert.deepEqual(await fields(),['Refresh test','5']);
+  await ui.evaluate('window.__releaseReminder()');
+  await until('finished refreshing reminders',()=>ui.evaluate('!document.querySelector("#refresh-btn").classList.contains("spinning")'));
+  assert.deepEqual(await fields(),['Refresh test','5']);
+  await ui.click('#reminder-form button[type=submit]');
+  await until('phone saves reminder',async()=>(await api('/api/reminders')).reminders.some(r=>r.title==='Refresh test'));
+  await until('draft cleared after success',async()=> (await fields())[0]==='');
+  const item = (await api('/api/reminders')).reminders.find(r=>r.title==='Refresh test');
+  assert.ok(item);
+  await api('/api/reminders/'+item.id+'/delete',{});
+  await ui.go('/');
+  await ui.wait('[data-open-wizard]');
+  console.log('PASS reminder survives refresh then clears after successful submission');
 }
 
 async function checkNativeTeam(codexAccount, codexModel, agyAccount, agyModel, ui) {
@@ -1739,6 +1799,7 @@ async function main() {
     },
   });
   const ui = await openBrowser();
+  if (mobileOnly) await checkReminderRefresh(ui);
   if (supervisionOnly || process.argv.slice(2).length === 0) {
     await checkSupervision({ ui, api, until, activeRuns, service, browserErrors });
     if (supervisionOnly) return;
@@ -1759,7 +1820,17 @@ async function main() {
       assert.equal(a.status, 'completed', 'Log into Antigravity first');
       const model = chooseModel(a.account, a.account.models.filter(item => /^gemini/i.test(item.id)).map(item => item.id));
       assert.match(model.modelId, /^gemini/i);
+      const original = service.studio.modelAdapters.antigravity;
+      let calls = 0;
+      service.studio.modelAdapters.antigravity = {
+        ...original,
+        async complete(...args) {
+          assert.ok(++calls <= 2, 'Limit: one seed and two resumed Antigravity turns');
+          return original.complete(...args);
+        },
+      };
       await checkNativeTeam(c.account, lead, a.account, model, ui);
+      assert.equal(calls, 2);
     } else await checkNativeSession(c.account, lead, ui);
     return;
   }

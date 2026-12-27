@@ -656,7 +656,8 @@ export class Studio {
         const cliTransient = isCli && (['MODEL_BUSY', 'MODEL_TIMEOUT', 'MODEL_CONNECTION', 'MODEL_RESPONSE'].includes(code)
           || (code === 'MODEL_CLI' && /temporar|timed? out|interrupted|broken pipe|no output|tool.*failed|工具.*失败/i.test(error instanceof Error ? error.message : '')));
         const canRetryExternal = external && (code === 'MODEL_BUSY' || cliTransient) && (!cloud || cloud.unlimited || cloud.remaining > 0);
-        if (meta?.costLimitUsd == null && attempt === 1 && (external ? canRetryExternal : retryable) && onRetry?.() !== false) {
+        // A resumed session may already have stored the prompt when its receipt was lost.
+        if (!execution.requireResume && meta?.costLimitUsd == null && attempt === 1 && (external ? canRetryExternal : retryable) && onRetry?.() !== false) {
           let reserved = !external;
           if (external) {
             try {

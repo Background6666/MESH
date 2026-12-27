@@ -124,6 +124,10 @@ export class MeshCore {
         selection = validateSelection(JSON.parse(body.message?.content ?? ''), context.skills);
       } catch { /* Invalid output is handled by the rule fallback. */ }
       if (!selection) return rules('invalid');
+      // A plain status query cannot authorize a different action or an unsolicited skill.
+      // Longer requests such as "fix the progress bar" still use semantic routing.
+      const statusOnly = /^(?:(?:请|帮我|请帮我)?(?:查看|查询|显示|看看|检查)?(?:当前)?(?:项目|任务|运行)?(?:状态|进度)|(?:(?:show|check|get)\s+)?(?:(?:current|the)\s+)?(?:(?:project|task|run)\s+)?(?:status|progress))\s*[?？。.!！]?$/iu.test(text.trim());
+      if (statusOnly && (selection.intent !== 'status' || selection.skill !== null)) return rules('invalid');
       // Explicit skill names and high-risk intents retain the backend interpretation.
       selection.skill = skill ?? selection.skill;
       if (fallback.intent === 'notify') selection.intent = 'notify';
