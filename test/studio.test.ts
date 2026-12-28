@@ -13623,3 +13623,102 @@ test('AGY 项目内和完全权限回退只声明平台工具，保留恢复请�
     assert.doesNotMatch(result.system + result.user, /完全权限|原生|满血|MCP|严禁输出|增量消息/);
   }
 });
+
+test('Claude catalog reads only a matching initialize response and sends no model prompt', async () => {
+  const { getClaudeCliCatalog, claudePrintArgs } = await import('../src/external.ts');
+  const { harnessLaunch, harnessSpec } = await import('../src/agent-harness.ts');
+  const models = [
+    { value:'default', displayName:'Default', supportedEffortLevels:['high'] },
+    { value:'fable', displayName:'Fable 5.2', resolvedModel:'claude-fable-5-2', supportsEffort:true,
+      supportedEffortLevels:['max','other','xhigh','high','low','medium','max'] },
+    { value:'opus', displayName:'Opus 5.6', supportedEffortLevels:['high','max'] },
+    { value:'claude-haiku-4-5', displayName:'Haiku', supportsEffort:false, supportedEffortLevels:['max'] },
+    { value:'future', displayName:'Future' }, { value:'--danger' }, { value:'bad model' }, null,
+  ];
+  const calls: string[] = [];
+  const found = await getClaudeCliCatalog(async (args, _timeout, input) => {
+    calls.push(args[0]);
+    if (args[0] === 'auth') return JSON.stringify({ loggedIn:true, email:'user@example.com' });
+    assert.ok(args.includes('--no-session-persistence') && args.includes('--strict-mcp-config'));
+    assert.equal(args[args.indexOf('--tools') + 1], '');
+    const msg = JSON.parse(input!);
+    assert.equal(msg.type, 'control_request');
+    assert.deepEqual(msg.request, {subtype:'initialize'});
+    const reply = (id: string, rows: unknown[]) => JSON.stringify({ type:'control_response',
+      response:{ request_id:id, subtype:'success', response:{ models:rows, account:{email:'User@example.com'} } } });
+    return ['notice',reply('unrelated',[{value:'wrong'}]),reply(msg.request_id,models)].join('\n');
+  });
+  assert.deepEqual(calls, ['auth','-p']);
+  assert.deepEqual(found.models.map(m=>m.id), ['default','fable','opus','claude-haiku-4-5','future']);
+  assert.equal(found.models[1].name,'Fable 5.2');
+  assert.deepEqual(found.models.map(m=>m.efforts), [['default','high'],['default','low','medium','high','xhigh','max'],
+    ['default','high','max'],['default'],['default']]);
+  for (const model of ['fable','opus']) {
+    const selected = { model, effort:'max' };
+    const direct = claudePrintArgs({args:[], useUserConfig:false},'test',selected);
+    const isolated = harnessLaunch(harnessSpec('claude-code'), { ...selected, system:'test',prompt:'test' }).argv;
+    for (const args of [direct,isolated]) {
+      assert.equal(args[args.indexOf('--effort')+1],'max');
+      assert.equal(args[args.indexOf('--model')+1],model);
+    }
+  }
+});
+
+test('Claude catalog rejects wrong-account, empty or stale responses without inventing models', async () => {
+  const { getClaudeCliCatalog } = await import('../src/external.ts');
+  for (const kind of ['wrong','invalid','stale','error','empty']) {
+    await assert.rejects(getClaudeCliCatalog(async (args, _timeout, input) => {
+      if (args[0] === 'auth') return JSON.stringify({ loggedIn:true, email:'test@example.com' });
+      if (kind === 'invalid') return 'not-json';
+      return JSON.stringify({ type:'control_response', response:{
+        request_id:kind === 'stale' ? 'old' : JSON.parse(input!).request_id, subtype:kind === 'error' ? 'error' : 'success',
+        response:{ models:kind === 'empty' ? [] : [{value:'opus'}], account:kind === 'wrong' ? {email:'other@example.com'} : {} },
+      } });
+    }), {code:'MODEL_RESPONSE'});
+  }
+  await assert.rejects(getClaudeCliCatalog(async args => {
+    assert.equal(args[0],'auth');
+    return '{"loggedIn":false}';
+  }), {code:'MODEL_AUTH'});
+});
+
+test('Claude account binding round-trips Fable and Opus max and rejects unsupported effort', async t => {
+  const root = mkdtempSync(join(tmpdir(),'mesh-claude-effort-'));
+  const calls: unknown[] = [];
+  const studio = new Studio(join(root,'studio.sqlite'), {
+    'claude-code': { async check(){}, async complete(model,ctx) {
+      calls.push([model.model,ctx.execution?.effort]);
+      return {answer:'OK',input:1,output:1};
+    } },
+  }, {root, services:{ async openLogin(){}, async discover(){return {method:'fixture', models:[
+    {id:'fable', name:'Fable', efforts:['default','max']}, {id:'opus',name:'Opus', efforts:['default','high','max']},
+    {id:'haiku',name:'Haiku',efforts:['default']},
+  ]};} }});
+  t.after(()=>{studio.close();rmSync(root,{recursive:true,force:true});});
+  const account = await studio.accounts.refresh((await studio.accounts.connect({providerId:'claude-code',alias:'test'})).id);
+  assert.throws(()=>studio.accounts.validate({accountId:account.id,modelId:'haiku',effort:'max'}),{code:'INVALID_EFFORT'});
+  const project = studio.createProject({name:'catalog',goal:'test',workMode:'chat',
+    general:{name:'tester',modelId:studio.saveExternal('claude-code','opus','Opus').id}});
+  const member = studio.members(project.id).find(m=>m.role==='GENERAL_LEADER')!;
+  for (const modelId of ['fable','opus']) {
+    const primary=studio.accounts.validate({accountId:account.id,modelId,effort:'max'});
+    studio.bindAccounts(project.id,member.id,primary,null);
+    const binding=studio.accounts.binding(member.id)!.primary;
+    assert.deepEqual(binding,primary);
+    await studio.testMember(project.id,member.id,'OK',undefined,createCloudRun(['claude-code'],1),
+      {binding,permissionLevel:'read_only',toolMode:'platform'});
+  }
+  assert.deepEqual(calls,[['fable','max'],['opus','max']]);
+});
+
+test('Claude usage credits are model-specific, not a transient rate limit or subscription exhaustion', () => {
+  const message = 'Fable 5.2 requires usage credits. Switch to another model, or manage usage credits.';
+  const err = classifyCliFailure(JSON.stringify({type:'result',is_error:true,result:message,
+    error:'rate_limit',status:429}),'claude-code');
+  assert.equal(err.code,'MODEL_CREDITS_REQUIRED');
+  assert.match(err.message,/usage credits/i);
+  assert.equal(err.meta?.retryAfterMs,undefined);
+  assert.equal(classifyCliFailure('rate_limit 429','claude-code').code,'MODEL_BUSY');
+  assert.equal(classifyCliFailure('usage limit reached','claude-code').code,'MODEL_QUOTA');
+  assert.equal(classifyCliFailure('429 ' + message,'codex').code,'MODEL_BUSY');
+});

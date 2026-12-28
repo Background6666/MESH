@@ -1,10 +1,14 @@
 # MESH Desktop Beta
 
-**Windows source preview · v1.8.28-beta.1**
+**Windows source preview · v1.8.29-beta.1**
 
 MESH is a local workspace for coordinating AI agents on Windows. Give a task to one agent or a team, see what each member did, and review the results. If a run stalls, you can pause it, replace a member, or pick it up again after a restart.
 
-### DeepSeek Harness in this update
+### Claude Code model selection
+
+Open **Accounts → Claude Code → Refresh models**. MESH reads the signed-in client's model list and reasoning levels without sending a prompt. If your client lists Fable or Opus with Max, select the model and effort when assigning a project member. Existing assignments keep their choices. A model listing does not confirm access to a particular model or grant tool permissions.
+
+### DeepSeek Harness
 
 The Accounts panel now shows the Windows model catalog, isolated runtime status, read-only access and write-back access separately. A free recheck refreshes the installation status and existing evidence. It sends no prompt. MESH also verifies the exact ACP model selection before sending a request.
 

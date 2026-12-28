@@ -4,6 +4,7 @@ export const EFFORT_LABELS = {
   medium: '中',
   high: '高',
   xhigh: '极高',
+  max: '最高 (max)',
   default: '客户端默认',
 };
 

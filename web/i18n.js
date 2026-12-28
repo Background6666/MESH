@@ -1062,6 +1062,7 @@ export const DICTIONARY = {
     'effort.medium': '中',
     'effort.high': '高',
     'effort.xhigh': '极高',
+    'effort.max': '最高 (max)',
     'effort.default': '客户端默认',
 
     'perm.read_only.label': '只读 · 阅读',
@@ -2647,7 +2648,8 @@ export const DICTIONARY = {
     'effort.low': 'Low',
     'effort.medium': 'Medium',
     'effort.high': 'High',
-    'effort.xhigh': 'Max',
+    'effort.xhigh': 'Extra high',
+    'effort.max': 'Max',
     'effort.default': 'Client Default',
 
     'perm.read_only.label': 'Read-Only',

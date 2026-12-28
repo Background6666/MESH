@@ -85,12 +85,6 @@ const cloudEndpoints = {
 };
 const maxCliBytes = 2_000_000;
 const validModel = validModelId;
-const claudeChoices = [
-  {id:'default', name:'Claude Code 默认模型'},
-  {id:'sonnet', name:'Sonnet'},
-  {id:'opus', name:'Opus'},
-  {id:'haiku', name:'Haiku'},
-];
 const asObject = (value: unknown): Json => value && typeof value === 'object' && !Array.isArray(value) ? value as Json : {};
 const list = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -308,6 +302,13 @@ export function classifyCliFailure(output: string, provider?: ExternalProvider) 
     }
   }
   const detail = sanitizeDiagnostic(output);
+  // The CLI may wrap a per-model credits requirement in a 429. Retrying, switching
+  // accounts or marking the entire subscription as exhausted would be misleading.
+  if (provider === 'claude-code' && /\brequires? (?:additional )?usage credits\b/i.test(output)) {
+    return new StudioError('MODEL_CREDITS_REQUIRED',
+      'Claude 提示当前模型需要额外使用额度（usage credits）。请在 Claude 中检查额度或另选模型。' + (detail ? '（' + detail + '）' : ''),
+      { provider, detail:detail || null });
+  }
   const { resetAt, retryAfterMs } = parseResetHint(output);
   const hasServerError = /\b5\d\d\b|internal server error|deadline_exceeded/i.test(output);
   const meta = { resetAt, retryAfterMs, detail: detail || null, provider: provider ?? null, ...(hasServerError ? { hasServerError: true } : {}) };
@@ -1272,6 +1273,47 @@ export async function getGrokCliCatalog(run: (args: string[], timeout: number) =
   return { method: 'Grok Build 本机官方登录', models, ...(email ? { email } : {}) };
 }
 
+// Ask the authenticated CLI for the same per-model choices offered by its SDK. Send a
+// control frame only, never a user turn. Do not persist a conversation or enable tools.
+export async function getClaudeCliCatalog(run: (args: string[], timeout: number, input?: string) => Promise<string>): Promise<Connection> {
+  const status = parseJson(await run(['auth','status','--json'], 10000));
+  if (status.loggedIn !== true) throw new StudioError('MODEL_AUTH','请先在 Claude Code 完成授权。');
+  const email = typeof status.email === 'string' ? status.email.trim() : '';
+  const requestId = 'mesh-catalog';
+  const input = JSON.stringify({ type:'control_request', request_id:requestId, request:{ subtype:'initialize' } }) + '\n';
+  const output = await run([
+    '-p', '--no-session-persistence', '--input-format', 'stream-json', '--output-format', 'stream-json',
+    '--verbose', '--tools', '', ...claudeIsolationArgs(false),
+  ], 15000, input);
+  for (const line of output.split(/\r?\n/)) {
+    if (!line.trim().startsWith('{')) continue;
+    let frame: Json;
+    try { frame = parseJson(line); } catch { continue; }
+    const response = asObject(frame.response);
+    if (frame.type !== 'control_response' || response.request_id !== requestId) continue;
+    if (response.subtype !== 'success') break;
+    const body = asObject(response.response);
+    const identity = asObject(body.account).email;
+    if (email && typeof identity === 'string' && identity.trim() && email.toLowerCase() !== identity.trim().toLowerCase()) {
+      throw new StudioError('MODEL_RESPONSE', '读取模型时 Claude Code 账号发生变化，请核对登录后重试。');
+    }
+    const models = catalog(list(body.models).flatMap(item => {
+      const row = asObject(item);
+      if (typeof row.value !== 'string' || !validModel.test(row.value)) return [];
+      const id = row.value;
+      const label = typeof row.displayName === 'string' ? row.displayName.trim() : '';
+      const name = id === 'default' ? 'Claude Code 默认模型' : label.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 100) || id;
+      const levels = row.supportsEffort === false ? [] : list(row.supportedEffortLevels);
+      const efforts = ['default', ...['low','medium','high','xhigh','max'].filter(level => levels.includes(level))];
+      return [{ id, name, efforts }];
+    }));
+    if (!models.length) break;
+    return { method:'Claude Code 授权', models, ...(email ? { email } : {}) };
+  }
+  // A transient CLI failure must not overwrite a previously working catalog with guessed aliases.
+  throw new StudioError('MODEL_RESPONSE', 'Claude Code 未返回有效的模型目录。请检查客户端版本后刷新模型。');
+}
+
 async function checkCli(provider: CliId) {
   if (provider === 'grok-build') {
     const availability = await grokBuildAvailability();
@@ -1299,10 +1341,7 @@ async function checkCli(provider: CliId) {
       if (!models.length) throw new StudioError('MODEL_AUTH','请先使用 agy 登录 Google 账户，再重新检测。');
       return {method:'Antigravity CLI 登录',models};
     }
-    const status = parseJson(await runCli(provider,executable,['auth','status','--json'],cwd,10000));
-    if (status.loggedIn !== true) throw new StudioError('MODEL_AUTH','请先在 Claude Code 完成授权。');
-    const email = typeof status.email === 'string' && status.email.trim() ? status.email.trim() : undefined;
-    return {method:'Claude Code 授权',models:claudeChoices, ...(email ? { email } : {})};
+    return getClaudeCliCatalog((args, timeout, input) => runCli(provider, executable, args, cwd, timeout, input));
   });
 }
 
