@@ -1,6 +1,6 @@
 # MESH Desktop Beta
 
-**Windows source preview · v1.8.27-beta.1**
+**Windows source preview · v1.8.28-beta.1**
 
 MESH is a local workspace for coordinating AI agents on Windows. Give a task to one agent or a team, see what each member did, and review the results. If a run stalls, you can pause it, replace a member, or pick it up again after a restart.
 
@@ -8,7 +8,7 @@ MESH is a local workspace for coordinating AI agents on Windows. Give a task to 
 
 The Accounts panel now shows the Windows model catalog, isolated runtime status, read-only access and write-back access separately. A free recheck refreshes the installation status and existing evidence. It sends no prompt. MESH also verifies the exact ACP model selection before sending a request.
 
-The [default DeepSeek Harness service](https://www.deepseek.com/en/harness/terms-of-use/) can spend Open Platform credit, including for text-only replies. MESH treats DSH as metered, including connections saved as subscriptions by previous versions. When metered use is disabled, MESH rejects these requests before starting a run. This release does not enable paid probes or grant new runtime permissions.
+The [default DeepSeek Harness service](https://www.deepseek.com/en/harness/terms-of-use/) can spend Open Platform credit, including for text-only replies. MESH treats DSH as metered, including connections saved as subscriptions by previous versions. When metered use is disabled, MESH rejects these requests before starting a run. The desktop now offers a separate paid check with seven isolation probes. Confirming that check does not authorize a task, and confirming a task does not authorize a paid check. Both still require the isolated runtime. The paid task prompt also works for a project with a single agent.
 
 ## Quick start
 
@@ -37,7 +37,7 @@ For Codex on Windows, choose the ChatGPT subscription you use in MESH-Probe. Sig
 
 For local Claude Code development, use a Git workspace and select workspace permission. MESH checks that Windows and the isolated CLI use the same Claude subscription and organization. The verified Linux build runs on a copy. Install `bubblewrap` and `socat` inside your dedicated MESH-Probe environment before using native shell commands. The Windows host and team runner keep their own grants. Existing linked conversations stay in platform mode.
 
-The Accounts panel checks for client version and file changes without sending model requests. Live probes still require confirmation and consume subscription quota. A changed build needs fresh evidence. The panel distinguishes the host permission from native project readiness. Grok Build uses text and MESH tools. Local DeepSeek Harness discovery permits model listing only. Native DeepSeek Harness and MiniMax Code tasks require verified isolated ACP builds.
+The Accounts panel checks for client version and file changes without sending model requests. Live probes require separate confirmation and can consume subscription quota or metered credit. A changed build needs fresh evidence. The panel distinguishes the host permission from native project readiness. Grok Build uses text and MESH tools. Local DeepSeek Harness discovery permits model listing only. Native DeepSeek Harness and MiniMax Code tasks require verified isolated ACP builds.
 
 ### Run without installing
 

@@ -144,5 +144,33 @@ test('桌面和本机派发接口均须在创建 DSH 任务前处理禁付费标
     await blocked('agent-checks/run',{provider:dsh,force:true,spendQuota:true});
     assert.equal(db.prepare('SELECT count(*) n FROM studio_runs').get()?.n,0);
     assert.equal(calls,0);
+    const post=async (path:string, body:object)=>fetch(base+'/api/'+path,{method:'POST',
+      headers:{origin:base,'content-type':'application/json'},body:JSON.stringify(body)});
+    const live={provider:dsh,force:true,spendQuota:true,allowMeteredProbe:true};
+    for (const denial of [{disallowPayg:true},{allowPayg:false},{allowMeteredProbe:'true'},{allowPayg:true,allowMeteredProbe:false}]) {
+      await blocked('agent-checks/run',{...live,...denial});
+    }
+    // No sandbox in this fixture. Billing consent reaches the isolation gate without granting execution.
+    const authorized=await post('agent-checks/run',live);
+    assert.equal(authorized.status,200);
+    const report=await authorized.json();
+    assert.equal(report.level,'refused');
+    assert.equal(report.harness.canReadOnly,false);
+    assert.equal(report.harness.canWriteBack,false);
+    await blocked('agent-checks/run',{provider:dsh,force:true,spendQuota:true});
+    const task=await post('projects/'+project.id+'/runs',{prompt:'JS fixture',permissionLevel:'read_only',
+      toolMode:'platform',executionMode:'fast_direct',allowPayg:true});
+    assert.equal(task.status,202);
+    const {id}=await task.json();
+    let state='';
+    for(let i=0;i<100;i++){
+      state=String(db.prepare('SELECT state FROM studio_runs WHERE id=?').get(id)?.state);
+      if (state==='PAUSED') break;
+      await new Promise(resolve=>setTimeout(resolve,60));
+    }
+    assert.equal(state,'PAUSED');
+    assert.equal(calls,0);
+    await blocked('projects/'+project.id+'/runs',{prompt:'JS fixture',allowPayg:false});
+    assert.equal(db.prepare('SELECT count(*) n FROM studio_runs').get()?.n,1);
   } finally { process.env=env; }
 });

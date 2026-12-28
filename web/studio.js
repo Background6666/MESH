@@ -6258,14 +6258,15 @@ async function ensureAgentChecks(providers) {
   if (changed && connectModalOpen()) openConnectModal();
 }
 // Subscription consent never authorizes a metered DSH probe. Free checks still use spendQuota=false.
-async function runAgentCheck(provider, force, spendQuota = false) {
-  if (provider === 'deepseek-harness' && spendQuota === true) return notify(t('accounts.dsh.probeBlocked'));
+async function runAgentCheck(provider, force, spendQuota = false, allowMeteredProbe = false) {
+  if (agentChecksInFlight.has(provider)) return;
+  if (provider === 'deepseek-harness' && spendQuota && !allowMeteredProbe) return notify(t('accounts.dsh.probeNotice'));
   agentChecksInFlight.add(provider);
   const previous = ui.agentChecks.get(provider);
   ui.agentChecks.set(provider, { provider, pending: true, name: previous?.name || adapter.getProvider(provider)?.name || provider });
   if (force && connectModalOpen()) openConnectModal();
   try {
-    const check = await adapter.runAgentCheck(provider, force, spendQuota === true);
+    const check = await adapter.runAgentCheck(provider, force, spendQuota === true, allowMeteredProbe);
     ui.agentChecks.set(provider, check);
     // Both the account card and the adapter list use this cache. Refresh the live part on a free re-check.
     const item = ui.agentAdapters?.adapters?.find?.(candidate => candidate.id === provider);
@@ -6297,7 +6298,8 @@ function deepseekHarnessStatusHtml(item) {
     <div style="color:var(--text-secondary)">${esc(t('accounts.dsh.catalogHint'))}</div>
     <div><strong>MESH-Probe · ${esc(status)}</strong>${permissions ? ' · ' + esc(permissions) : ''}</div>
     ${harness?.runtimeReason ? `<div data-harness-runtime-reason="1">${esc(harness.runtimeReason)}</div>` : ''}
-    <div style="color:var(--text-secondary)">${esc(t('accounts.dsh.probeBlocked'))}</div>
+    <div style="color:var(--text-secondary)">${esc(t('accounts.dsh.probeNotice'))}</div>
+    <button type="button" class="btn xs" data-harness-probe="deepseek-harness" ${agentChecksInFlight.has('deepseek-harness') ? 'disabled' : ''}>${esc(t('accounts.dsh.probeStart'))}</button>
   </div>`;
 }
 
@@ -8363,7 +8365,7 @@ async function handleClick(event) {
     const prevText = btn.textContent;
     const deadlineCfg = resolveComposerDeadline(comp);
     if (deadlineCfg.error) return notify(deadlineCfg.error);
-    const paid = linked && sessionUsesPayg(proj, target);
+    const paid = sessionUsesPayg(proj, target);
     if (paid && !confirmSessionPayg()) return;
     btn.disabled = true;
     btn.textContent = t('btn.restarting');
@@ -8440,9 +8442,9 @@ async function handleClick(event) {
       btn.disabled = false;
     }
   }
-  // Reject stale harness or CLI buttons before showing any subscription confirmation.
   if (btn.dataset.harnessProbe === 'deepseek-harness' || btn.dataset.agentProbe === 'deepseek-harness') {
-    return notify(t('accounts.dsh.probeBlocked'));
+    if (agentChecksInFlight.has('deepseek-harness') || !window.confirm(t('accounts.dsh.probeConfirm'))) return;
+    return runAgentCheck('deepseek-harness', true, true, true);
   }
   if (btn.dataset.harnessProbe) {
     const id = btn.dataset.harnessProbe;
@@ -10795,11 +10797,11 @@ function openPermissionMismatchModal(projectId, mismatch) {
 
 function sessionUsesPayg(proj, target) {
   return proj.members.some(member => (!target || member.id === target)
-    && billingTypeOf(adapter.getAccount(member.accountId)) === 'payg');
+    && billingTypeOf(adapter.getAccount(member.accountId), adapter.getProvider(member.providerId)) === 'payg');
 }
 
 function confirmSessionPayg() {
-  return window.confirm('本次会调用按量计费的 API 账号，可能产生费用。继续发送吗？');
+  return window.confirm(t('billing.actionConfirm'));
 }
 
 async function executeComposerSend(projectId, opts = {}) {
@@ -10817,7 +10819,7 @@ async function executeComposerSend(projectId, opts = {}) {
   const deadlineCfg = resolveComposerDeadline(comp);
   if (deadlineCfg.error) return notify(deadlineCfg.error);
   const targetMemberId = proj.sessionMembers?.length > 1 ? comp.sessionTargetMemberId : undefined;
-  const paidMember = proj.sessionMembers?.length > 1 && sessionUsesPayg(proj, targetMemberId);
+  const paidMember = sessionUsesPayg(proj, targetMemberId);
   if (paidMember && !confirmSessionPayg()) return;
   const run = await adapter.startRun(projectId, {
     prompt: comp.text,

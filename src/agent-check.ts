@@ -647,7 +647,7 @@ export function probeSpendsQuota(provider: string) {
 
 export function agentProbeNotice(provider: string) {
   const profile = agentProfile(provider);
-  if (profile.provider === 'deepseek-harness') return 'DSH 默认模型按用量扣除 DeepSeek 开放平台余额。订阅额度授权不涵盖按量实测，当前仅可免费检查安装、登录及已有证据。';
+  if (profile.provider === 'deepseek-harness') return 'DSH 实测包含 7 项检测，可能按用量扣除 DeepSeek 平台余额。请在电脑的账号页单独确认本次付费实测，普通刷新免费。';
   return profile.kind === 'harness' ? harnessProbeNotice
     : '开始实测会在 MESH-Probe 隔离环境内启动 ' + profile.name + ' 并调用它的模型，共 7 项边界探测，会消耗该账号的订阅额度，不是免费检测。普通检测只核对版本、哈希和已有证据，不发送提示词。';
 }

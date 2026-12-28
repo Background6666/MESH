@@ -37,7 +37,7 @@ export function describeAcp(provider: string, value: Availability, hostInstalled
     not_installed: '先在 MESH-Probe 安装 Linux 版 ' + name + ' 和官方 ACP 启动清单。重新检测不会自动安装。',
     manifest: '请修复 MESH-Probe 中 ' + name + ' 的 ACP 清单，核对来源、参数和 root 所有权。',
     not_signed_in: '请在 MESH-Probe 内使用 ' + name + ' 官方登录，Windows 登录不会自动转移。登录后再运行实测。',
-    needs_probe: provider === dsh ? '当前构建缺少有效实测证据。DSH 实测可能扣余额，普通刷新不能授予权限。' : '请在「Agent 检测」为 MESH-Probe 中的当前构建运行实测。普通检测不消耗额度，也不授予权限。',
+    needs_probe: provider === dsh ? '当前构建缺少有效证据。请在账号页选择「付费实测」。普通刷新免费，不能授予权限。' : '请在「Agent 检测」为 MESH-Probe 中的当前构建运行实测。普通检测不消耗额度，也不授予权限。',
     ready: canWriteBack ? '' : 'MESH-Probe 已通过只读检测，项目写回仍需完整实测和项目授权。',
   })[runtimeState];
   const runtimeReason = [hostCatalogAvailable && !canReadOnly ? 'Windows 端仅提供模型目录。' : '',value.reason,nextAction]

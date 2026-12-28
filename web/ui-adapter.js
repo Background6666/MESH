@@ -6,6 +6,7 @@ import {
   defaultEffortFor,
   EFFORT_LABELS,
 } from './demo-data.js';
+import { t as translate } from './i18n.js';
 import { localDemoVoiceCorrect } from './voice-input.js';
 
 const STORAGE_KEY = 'ai_studio_ui_preview_v3_accounts';
@@ -1303,8 +1304,8 @@ const liveProviders = [
     { id: 'gemini-api', name: 'Gemini API', billingType: 'payg' },
     { id: 'deepseek-api', name: 'DeepSeek API', billingType: 'payg' },
     { id: 'compatible-api', name: 'OpenAI-compatible API', billingType: 'payg' },
-    // ACP agent harnesses (MESH-Probe only). Not APIs: no key, no MESH pay-per-use billing.
-    { id: 'deepseek-harness', name: 'DeepSeek Harness', billingType: 'subscription' },
+    // ACP transport and the provider's billing policy are independent.
+    { id: 'deepseek-harness', name: 'DeepSeek Harness', billingType: 'payg' },
     { id: 'minimax-code', name: 'MiniMax Code', billingType: 'subscription' },
     { id: 'ollama', name: '本地 Ollama', billingType: 'local' },
     { id: 'mock', name: '内置模拟', billingType: 'local' },
@@ -2112,6 +2113,14 @@ function createLiveAdapter(onChange) {
     await sync(accounts);
     return result;
   }
+  // Only direct actions use this prompt. Never persist consent or retry a rejected call.
+  function authorizeDsh(id, payload, leaderOnly = false) {
+    const needsConsent = getProject(id)?.members?.some(member =>
+      (!leaderOnly || member.baseRole === 'GENERAL_LEADER') && member.providerId === 'deepseek-harness');
+    if (!needsConsent || payload.disallowPayg === true || typeof payload.allowPayg === 'boolean') return payload;
+    if (!window.confirm(translate('billing.actionConfirm'))) throw new Error(translate('billing.actionCancel'));
+    return { ...payload, allowPayg: true };
+  }
   const binding = raw => ({ providerId: raw.providerId, accountId: raw.accountId, modelId: raw.modelId, effort: raw.effort });
   const backupBinding = raw => raw && raw.enabled !== false && raw.accountId && raw.modelId
     ? { ...binding(raw), autoSwitchOnQuota: raw.autoSwitchOnQuota !== false, costLimitUsd: raw.costLimitUsd }
@@ -2181,7 +2190,10 @@ function createLiveAdapter(onChange) {
       request('/api/self-update/iterate', { prompt, developer, reviewer, authorize }),
     cancelSelfIteration: id => request('/api/self-update/cancel-iteration', { id }),
     listAgentAdapters: () => request('/api/agent-adapters'),
-    runAgentCheck: (provider, force, spendQuota = false) => request('/api/agent-checks/run', { provider, force: Boolean(force), spendQuota: spendQuota === true }),
+    runAgentCheck: (provider, force, spendQuota = false, allowMeteredProbe = false) => request('/api/agent-checks/run', {
+      provider, force: Boolean(force), spendQuota: spendQuota === true,
+      ...(provider === 'deepseek-harness' && spendQuota === true && allowMeteredProbe === true ? {allowMeteredProbe:true} : {}),
+    }),
     listSkills: projectId => request('/api/skills' + (projectId ? '?projectId=' + encodeURIComponent(projectId) : '')),
     getSkill: (name, projectId) => request('/api/skills/' + encodeURIComponent(name) + (projectId ? '?projectId=' + encodeURIComponent(projectId) : '')),
     saveSkill: input => request('/api/skills', input),
@@ -2325,7 +2337,8 @@ function createLiveAdapter(onChange) {
         prompt: input.prompt, budgetTier: input.budgetId === 'unlimited' ? undefined : input.budgetId,
         permissionLevel: input.permissionLevel, customPolicy: input.customPolicy,
         ...(input.sessionTargetMemberId ? { sessionTargetMemberId: input.sessionTargetMemberId } : {}),
-        ...(input.allowPayg === true ? { allowPayg: true } : {}),
+        ...(typeof input.allowPayg === 'boolean' ? { allowPayg: input.allowPayg } : {}),
+        ...(input.disallowPayg === true ? { disallowPayg:true } : {}),
         ...(input.toolMode ? { toolMode: input.toolMode } : {}),
         ...(input.allowNativeSubagents !== undefined ? { allowNativeSubagents: Boolean(input.allowNativeSubagents) } : {}),
         ...(input.allowHostWide === true ? { allowHostWide: true } : {}),
@@ -2367,15 +2380,15 @@ function createLiveAdapter(onChange) {
     },
     pauseRun: (id, runId) => post(endpoint(id) + '/runs/' + runId + '/pause', {}),
     stopRun: (id, runId) => post(endpoint(id) + '/runs/' + runId + '/stop', {}),
-    resumeRun: (id, runId, extraTokens) => post(endpoint(id) + '/runs/' + runId + '/resume', extraTokens ? { extraTokens } : {}),
+    resumeRun: (id, runId, extraTokens) => post(endpoint(id) + '/runs/' + runId + '/resume', authorizeDsh(id, extraTokens ? { extraTokens } : {})),
     steerRun: (id, runId, text) => post(endpoint(id) + '/runs/' + runId + '/steer', { text }),
-    reworkRun: (id, runId, extraRounds = 1, feedback) => post(endpoint(id) + '/runs/' + runId + '/rework', {
+    reworkRun: (id, runId, extraRounds = 1, feedback) => post(endpoint(id) + '/runs/' + runId + '/rework', authorizeDsh(id, {
       extraRounds,
       ...(feedback ? { feedback } : {}),
-    }),
-    approvePlan: (id, runId, feedback) => post(endpoint(id) + '/runs/' + runId + '/approve-plan', feedback ? { feedback } : {}),
-    decideStaffing: (id, runId, approved) => post(endpoint(id) + '/runs/' + runId + '/staffing-approval', { approved: Boolean(approved) }),
-    draftBrief: (id, prompt) => request(endpoint(id) + '/draft-brief', { prompt }),
+    })),
+    approvePlan: (id, runId, feedback) => post(endpoint(id) + '/runs/' + runId + '/approve-plan', authorizeDsh(id, feedback ? { feedback } : {})),
+    decideStaffing: (id, runId, approved) => post(endpoint(id) + '/runs/' + runId + '/staffing-approval', authorizeDsh(id, { approved: Boolean(approved) })),
+    draftBrief: (id, prompt) => request(endpoint(id) + '/draft-brief', authorizeDsh(id, { prompt }, true)),
     getVoiceCorrectionService: id => request(endpoint(id) + '/voice-correct/service'),
     correctVoiceTranscript: (id, transcript, existingDraft) => request(endpoint(id) + '/voice-correct', {
       transcript,

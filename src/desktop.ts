@@ -1623,10 +1623,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
         // CLI agents (Codex, Claude Code, ...) answer probes with their model too, so the same consent applies to them.
         const modelProbe = probeSpendsQuota(input.provider);
         const spendQuota = modelProbe && input.spendQuota === true;
-        if (spendQuota && input.provider === 'deepseek-harness') {
+        // Authorize each DSH check separately. A normal re-check, subscription consent or a paid task
+        // cannot authorize seven metered probes, and an explicit spending restriction always wins.
+        const allowMeteredProbe = input.provider === 'deepseek-harness' && spendQuota
+          && input.allowMeteredProbe === true && input.disallowPayg !== true && input.allowPayg !== false;
+        if (spendQuota && input.provider === 'deepseek-harness' && !allowMeteredProbe) {
           throw new StudioError('PAYG_CONFIRM_REQUIRED', agentProbeNotice(input.provider), {provider:input.provider, billingType:'payg'});
         }
-        const checked = await agentChecks.check(input.provider, { force: input.force === true && (!modelProbe || spendQuota), spendQuota });
+        const checked = await agentChecks.check(input.provider, { force: input.force === true && (!modelProbe || spendQuota), spendQuota, allowMeteredProbe });
         if (isHarnessProvider(input.provider)) await refreshHarnessStates(true);
         if (modelProbe && !spendQuota) return json(res, { ...await withProjectStatus(checked, harnessRuntime), ...harnessSummary(checked),
           ...(['claude-code', 'codex'].includes(input.provider) && harnessRuntime ? {probeNotice: agentProbeNotice(input.provider)} : {}) });
