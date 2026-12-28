@@ -6296,6 +6296,9 @@ function deepseekHarnessStatusHtml(item) {
     <div data-dsh-billing="payg"><strong>${esc(t('accounts.dsh.billing'))}</strong> ${esc(t('accounts.dsh.paygDisabled'))}</div>
     <div><strong>${esc(t('accounts.dsh.catalog'))}</strong> · ${esc(t(catalogStatus))}</div>
     <div style="color:var(--text-secondary)">${esc(t('accounts.dsh.catalogHint'))}</div>
+    <div data-dsh-text-only="1"><strong>${esc(t('accounts.dsh.textTitle'))}</strong> · ${esc(harness?.textOnly?.available
+      ? harness.textOnly.models.map(id=>id.split('/').pop()).join(' / ') : t('accounts.dsh.textUnknown'))}</div>
+    <div style="color:var(--text-secondary)">${esc(t('accounts.dsh.textHint'))}</div>
     <div><strong>MESH-Probe · ${esc(status)}</strong>${permissions ? ' · ' + esc(permissions) : ''}</div>
     ${harness?.runtimeReason ? `<div data-harness-runtime-reason="1">${esc(harness.runtimeReason)}</div>` : ''}
     <div style="color:var(--text-secondary)">${esc(t('accounts.dsh.probeNotice'))}</div>
@@ -8352,6 +8355,7 @@ async function handleClick(event) {
     const proj = adapter.getProject(ui.projectId);
     const oldRun = proj?.runs.find(r => r.id === btn.dataset.restartRun);
     if (!oldRun?.prompt) return notify('未找到原轮次的任务内容。');
+    if (oldRun.textOnly) return notify(t('accounts.dsh.textResend'));
     const linked = Boolean(proj.sessionMembers?.length || oldRun.hasDirectEvent || oldRun.restartTarget);
     const target = linked ? oldRun.restartTarget : undefined;
     if (linked && (typeof target !== 'string' || (target === '' && oldRun.hasDirectEvent)
@@ -10820,11 +10824,18 @@ async function executeComposerSend(projectId, opts = {}) {
   if (deadlineCfg.error) return notify(deadlineCfg.error);
   const targetMemberId = proj.sessionMembers?.length > 1 ? comp.sessionTargetMemberId : undefined;
   const paidMember = sessionUsesPayg(proj, targetMemberId);
-  if (paidMember && !confirmSessionPayg()) return;
+  const solo = proj.members.length === 1 ? proj.members[0] : null;
+  const textOnly = solo?.providerId === 'deepseek-harness' && solo.modelId?.startsWith('deepseek-account/')
+    && !proj.workspaceDir && proj.workMode !== 'work' && !proj.sessionMembers?.length
+    && comp.permissionId === 'read_only' && ['auto','fast_direct'].includes(comp.executionMode || 'auto')
+    && (comp.checkMode || 'project') === 'project';
+  if (textOnly ? !window.confirm(t('accounts.dsh.textConfirm',{model:solo.modelId})) : paidMember && !confirmSessionPayg()) return;
   const run = await adapter.startRun(projectId, {
     prompt: comp.text,
+    textOnly,
+    ...(textOnly ? {textModelId:solo.modelId,textAccountId:solo.accountId} : {}),
     sessionTargetMemberId: targetMemberId,
-    allowPayg: paidMember || undefined,
+    allowPayg: paidMember || textOnly || undefined,
     attachments: comp.attachments,
     budgetId: tierForBudgetLimit(comp.budgetLimit ?? 0),
     customTokenBudget: comp.budgetLimit ?? 0,

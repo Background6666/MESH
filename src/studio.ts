@@ -4,6 +4,8 @@ import { dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { adapters } from './models.ts';
 import type { ModelAdapter } from './models.ts';
+import { plainAnswer } from './readonly-reply.ts';
+import type { TextDriver, TextGrant } from './text-channel.ts';
 import { Store } from './store.ts';
 import { intBetween, isExternalProvider, isHarnessProvider, requiredText, StudioError } from './types.ts';
 import type { BudgetTier, CustomPermissionPolicy, ExternalProvider, Member, MemberSettings, Model, ModelResponse, ModelSettings, PermissionLevel, Provider, SessionCumulativeUsage, ToolMode, WorkMode } from './types.ts';
@@ -500,6 +502,24 @@ export class Studio {
     }
   }
 
+  // Only the desktop composition registers model-only drivers. No tool authority is
+  // derived from this registry, including for the same provider's native adapter.
+  readonly textDrivers = new Map<string, TextDriver>();
+
+  textGrant(projectId: string, memberId: string): TextGrant {
+    const project = this.project(projectId);
+    const members = this.members(projectId);
+    const primary = this.accounts.binding(memberId)?.primary;
+    const driver = primary && this.textDrivers.get(primary.providerId);
+    if (project.workspaceDir || project.workMode !== 'chat' || members.length !== 1
+      || members[0].id !== memberId || members[0].role !== 'GENERAL_LEADER'
+      || !primary || !driver || !driver.accepts(primary.modelId)) {
+      throw new StudioError('TEXT_UNAVAILABLE','纯文本模式需要未绑定目录的单人聊天项目和受支持的账号模型。');
+    }
+    const binding = this.accounts.validate(primary);
+    return { projectId, memberId, binding, driver };
+  }
+
   async testMember(
     projectId: string,
     memberId: string,
@@ -531,6 +551,7 @@ export class Studio {
       chatMessages?: Array<Record<string, unknown>>;
       onCallStart?: (callId: string) => void;
       onMetered?: (reply: MeteredModelResponse) => void;
+      textGrant?: TextGrant;
     },
   ) {
     if (meta?.signal?.aborted) throw new StudioError('RUN_STOPPED', '已停止当前运行。');
@@ -570,7 +591,18 @@ export class Studio {
       }
     }
     let codexPlatform = false;
-    if (this.agentGate) {
+    const textGrant = meta?.textGrant;
+    if (textGrant) {
+      const fresh = this.textGrant(projectId,memberId);
+      if (textGrant.projectId !== projectId || textGrant.memberId !== memberId || textGrant.driver !== fresh.driver
+        || !binding || !account || binding !== textGrant.binding || fresh.binding.accountId !== binding.accountId
+        || fresh.binding.modelId !== binding.modelId || fresh.binding.providerId !== binding.providerId
+        || meta.permissionLevel !== 'read_only' || meta.toolMode !== 'platform' || meta.workDir
+        || meta.allowHostWide || meta.allowNativeSubagents || meta.persistSession || meta.requireResume
+        || meta.resumeSessionId || meta.backupAccount || meta.trustedProtocol || meta.chatMessages) {
+        throw new StudioError('TEXT_UNAVAILABLE','本次纯文本授权与当前账号、模型或权限不符。');
+      }
+    } else if (this.agentGate) {
       // A connected account is not evidence. The program that would run must be detected for this version and
       // environment: its own tools with write access need "execute", everything else at least "read_only".
       const provider = (connectedModel ?? this.model(this.member(projectId, memberId).modelId)).provider;
@@ -664,7 +696,9 @@ export class Studio {
       let result;
       try {
         if (meta?.signal?.aborted) throw new StudioError('RUN_STOPPED', '已停止当前运行。');
-        result = await this.modelAdapters[model.provider].complete(model, {
+        result = textGrant
+          ? await textGrant.driver.reply(textGrant.binding.modelId, prompt, model.maxOutput, meta?.signal)
+          : await this.modelAdapters[model.provider].complete(model, {
           project: meta?.workDir ? { ...project, workspaceDir: meta.workDir } : project,
           member,
           prompt,
@@ -672,7 +706,7 @@ export class Studio {
           budgetTier: meta?.budgetTier,
           execution,
         });
-        if (!result.answer.trim()) throw new StudioError('MODEL_RESPONSE', '模型没有返回可用内容。');
+        if (!textGrant && !result.answer.trim()) throw new StudioError('MODEL_RESPONSE', '模型没有返回可用内容。');
         if (execution.requireResume && (result.sessionId !== execution.resumeSessionId || result.sessionResumed !== true)) {
           throw new StudioError('MODEL_SESSION_RESUME', '模型未确认恢复原对话，本次请求已停止。');
         }
@@ -690,7 +724,7 @@ export class Studio {
           || (code === 'MODEL_CLI' && /temporar|timed? out|interrupted|broken pipe|no output|tool.*failed|工具.*失败/i.test(error instanceof Error ? error.message : '')));
         const canRetryExternal = external && (code === 'MODEL_BUSY' || cliTransient) && (!cloud || cloud.unlimited || cloud.remaining > 0);
         // A resumed session may already have stored the prompt when its receipt was lost.
-        if (!execution.requireResume && !execution.requireIsolatedClaude && !execution.isolatedCodexAccount && meta?.costLimitUsd == null && attempt === 1 && (external ? canRetryExternal : retryable) && onRetry?.() !== false) {
+        if (!textGrant && !execution.requireResume && !execution.requireIsolatedClaude && !execution.isolatedCodexAccount && meta?.costLimitUsd == null && attempt === 1 && (external ? canRetryExternal : retryable) && onRetry?.() !== false) {
           let reserved = !external;
           if (external) {
             try {
@@ -749,6 +783,8 @@ export class Studio {
         provider: model.provider,
         modelTag: model.model,
       };
+      const invalidText = textGrant && !plainAnswer(reply.answer,reply,true);
+      const invalidReason = '没有收到完整纯文本答复，未执行工具，未自动重试。';
       this.store.atomic(() => {
         if (meta?.costLimitUsd != null && turnInput != null && turnOutput != null) {
           const upper = (turnInput * 50 + turnOutput * 200) / 1_000_000;
@@ -757,11 +793,13 @@ export class Studio {
         // Even a provider that ignores cancellation may bill the late response.
         const cancelled = meta?.signal?.aborted;
         this.store.db.prepare("UPDATE calls SET finished_at=?, status=?, error_code=?, error_message=?, input_tokens=?, output_tokens=?, cached_tokens=?, cost_usd=? WHERE id=?")
-          .run(new Date().toISOString(), cancelled ? 'FAILED' : 'SUCCEEDED', cancelled ? 'RUN_STOPPED' : null,
-            cancelled ? '调用已取消，迟到结果已丢弃。' : null, turnInput, turnOutput, cached, billing.costUsd, callId);
+          .run(new Date().toISOString(), cancelled || invalidText ? 'FAILED' : 'SUCCEEDED',
+            cancelled ? 'RUN_STOPPED' : invalidText ? 'TEXT_RESPONSE' : null,
+            cancelled ? '调用已取消，迟到结果已丢弃。' : invalidText ? invalidReason : null, turnInput, turnOutput, cached, billing.costUsd, callId);
         meta?.onMetered?.({ ...reply, backupAccount: !!meta.backupAccount });
       });
       if (meta?.signal?.aborted) throw new StudioError('RUN_STOPPED', '调用已取消，迟到结果已丢弃。');
+      if (invalidText) throw new StudioError('TEXT_RESPONSE',invalidReason);
       return reply;
     }
     throw new Error('Model call loop exited unexpectedly');

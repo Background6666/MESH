@@ -6,6 +6,7 @@ import type { SeatState } from './member-control.ts';
 import { supervisionEvidence } from './supervision.ts';
 import { plainAnswer as isPlainReply, readonlyKey, reusable } from './readonly-reply.ts';
 import type { HeldReply } from './readonly-reply.ts';
+import type { TextGrant } from './text-channel.ts';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readdirSync, existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
@@ -453,6 +454,8 @@ function normalizeMaxReworkRounds(raw: unknown): number | null {
 }
 
 export type RunCheckpointState = {
+  // A restriction only. The paid one-turn grant is never serialized.
+  textOnly?: boolean;
   memberControls?: SeatState;
   heldReadonlyReply?: HeldReply;
   iterationBindings?: Record<string, AccountBinding>;
@@ -2082,6 +2085,7 @@ export class Workflow {
     }
     const sourceCp = this.getCheckpoint(sourceRunId);
     const sourceState = parseCheckpointState(sourceCp?.state_json, source.prompt);
+    if (sourceState.textOnly) throw new StudioError('TEXT_UNAVAILABLE','不能回放一次性付费消息，请在桌面重新发送。');
     if (sourceState.teamFileScope) throw new StudioError('TEAM_SCOPE', '远程任务请从小组服务器重新授权并提交。');
     const target = this.restartTarget(sourceRunId, sourceState, this.studio.members(projectId));
     if (target === null && this.nativeSessionsForProject(projectId).length) {
@@ -2281,6 +2285,7 @@ export class Workflow {
     const faultEvents = db.prepare("SELECT id,kind,text FROM studio_events WHERE run_id=? AND kind IN ('RUN_ALERT','PROJECT_PAUSED','ERROR') ORDER BY id DESC LIMIT 12");
     const linkedProject = this.nativeSessionsForProject(projectId).length > 0;
     const runMeta: Record<string, {
+      textOnly?: boolean;
       restartTarget: string | null;
       permissionLevel: PermissionLevel;
       deliverableRevision: number;
@@ -2352,6 +2357,7 @@ export class Workflow {
         }
       }
       runMeta[run.id] = {
+        ...(parsed?.textOnly ? {textOnly:true} : {}),
         restartTarget: linkedProject ? this.restartTarget(run.id, parsed, members) : null,
         permissionLevel: active?.policy.level ?? parsed?.permissionLevel ?? (project.workMode === 'work' ? 'workspace' : 'read_only'),
         deliverableRevision: deliveryRevisions.get(run.id) ?? 0,
@@ -2807,6 +2813,7 @@ export class Workflow {
       || !db.prepare("SELECT id FROM studio_runs WHERE id=? AND state='RUNNING'").get(runId)) {
       throw new StudioError('INVALID_STATE', '仅可在任务运行时发送纠偏指令。');
     }
+    if (active.state.textOnly) throw new StudioError('INVALID_STATE','本条消息已经发出，请等待回复后另发一条消息。');
     if ((active.state.pendingSteers?.length ?? 0) >= 8) throw new StudioError('INVALID_INPUT', '已有 8 条纠偏等待处理。');
     const item = { id: randomUUID(), text };
     const pending = [...(active.state.pendingSteers ?? []), item];
@@ -3016,7 +3023,7 @@ export class Workflow {
 
   private canResumeFrom(runState: string, runId: string, hasCheckpoint: boolean, state?: RunCheckpointState | null) {
     return !this.activeRuns.has(runId)
-      && !state?.pendingRevertSnapshot
+      && !state?.textOnly && !state?.pendingRevertSnapshot
       && (runState === 'PAUSED' || runState === 'INTERRUPTED' || (runState === 'STOPPED' && hasCheckpoint));
   }
 
@@ -3041,6 +3048,7 @@ export class Workflow {
     let mode: 'ready' | 'model_switched' | 'quota_recovered' | 'quota_exhausted' | 'quota_unknown' | 'not_resumable' = canResume ? 'ready' : 'not_resumable';
     let reason = pendingRevert
       ? `存在越界修改且自动回滚失败的待恢复快照（${pendingRevert.outside.join('、')}），请先完成快照回滚确认后再续跑。`
+      : state.textOnly ? '本次纯文本授权已结束，请在桌面重新发送。'
       : waitingForApproval ? '请先处理本轮正在等待的审批。'
       : canResume ? '可以从当前检查点继续执行剩余任务。' : '当前运行状态不需要续跑。';
     let quota: ProviderQuota | null = null;
@@ -3389,6 +3397,7 @@ export class Workflow {
     consent?: { providers?: unknown; limit?: unknown },
     runOptions?: RunOptions,
     replayedFromRunId?: string | null,
+    desktopTextOnly?: {accountId: unknown; modelId: unknown},
   ) {
     const teamScope = runOptions?.teamFileScope;
     this.requireTeamLease(teamScope);
@@ -3403,6 +3412,23 @@ export class Workflow {
     const linkedSessions = this.nativeSessionsForProject(projectId);
     const linkedSession = linkedSessions[0];
     const sessionTargetMemberId = runOptions?.sessionTargetMemberId;
+    let textGrant: TextGrant | undefined;
+    if (desktopTextOnly) {
+      if (teamScope || previousId || replayedFromRunId || linkedSessions.length || sessionTargetMemberId
+          || runOptions?.disallowPayg || runOptions?.unattended || runOptions?.untrustedTrigger
+          || runOptions?.iterationBindings || runOptions?.autoWorktree || runOptions?.allowNativeSubagents
+          || runOptions?.allowHostWide || runOptions?.requirePlanApproval || runOptions?.customPolicy
+          || (runOptions?.permissionLevel && runOptions.permissionLevel !== 'read_only')
+          || (runOptions?.toolMode && runOptions.toolMode !== 'platform')
+          || (runOptions?.checkMode && runOptions.checkMode !== 'project')
+          || !['auto','fast_direct'].includes(runOptions?.executionMode ?? 'auto')) {
+        throw new StudioError('TEXT_UNAVAILABLE','无工具通道只允许本机单人只读聊天，不能用于项目操作、远程任务或自动执行。');
+      }
+      textGrant = this.studio.textGrant(projectId, general.id);
+      if (desktopTextOnly.accountId !== textGrant.binding.accountId || desktopTextOnly.modelId !== textGrant.binding.modelId) {
+        throw new StudioError('TEXT_UNAVAILABLE','请刷新项目并重新确认所选账号和模型。');
+      }
+    }
     const develop = runOptions?.sessionDevelopment === true;
     const sessionTeam = linkedSessions.length > 0 && (members.length > 1 || Boolean(sessionTargetMemberId));
     if (develop && (linkedSessions.length < 2 || !reviewer || sessionTargetMemberId || project.workMode !== 'work' || !project.workspaceDir || runOptions?.autoWorktree !== true || runOptions.permissionLevel !== 'workspace' || runOptions.toolMode !== 'platform' || runOptions.checkMode !== 'independent' || !runOptions.disallowPayg || runOptions.allowHostWide || runOptions.allowNativeSubagents || runOptions.executionMode !== 'team')) throw new StudioError('NATIVE_SESSION_PERMISSION','对话协作开发需要独立复核和受限 Git 工作副本。');
@@ -3444,7 +3470,7 @@ export class Workflow {
     const memoryCommand = readMemoryCommand(prompt);
     if (memoryCommand && (develop || sessionTeam)) throw new StudioError('READ_ONLY_DENIED','请在设置中管理记忆，原对话消息不能修改全局记忆。');
     if (memoryCommand && !replayedFromRunId && !previousId && !runOptions?.unattended) {
-      if (runOptions?.permissionLevel === 'read_only' || runOptions?.untrustedTrigger) {
+      if (textGrant || runOptions?.permissionLevel === 'read_only' || runOptions?.untrustedTrigger) {
         throw new StudioError('READ_ONLY_DENIED', '只读模式下不允许写入或停用全局记忆。');
       }
       return this.executeMemoryCommand(projectId, general.id, prompt, memoryCommand);
@@ -3526,6 +3552,7 @@ export class Workflow {
     assertTaskPromptFits(combinedPrompt, profile.maxPromptChars - 8000);
     const startedAt = Date.now();
     const checkpointState = emptyCheckpointState(combinedPrompt, prior);
+    if (textGrant) checkpointState.textOnly = true;
     if (develop) {
       const locked: Record<string,AccountBinding> = {};
       for (const m of members) {
@@ -3604,7 +3631,7 @@ export class Workflow {
       }
     });
 
-    this.launchExecution(id, projectId, prompt, general, reviewer, leaders, participants, checkpointState, cloud);
+    this.launchExecution(id, projectId, prompt, general, reviewer, leaders, participants, checkpointState, cloud, false, textGrant);
     return id;
   }
 
@@ -3627,6 +3654,7 @@ export class Workflow {
     }
     const { members, reviewer, general, leaders, participants } = this.validateTeam(projectId);
     const checkpointState = parseCheckpointState(existingRow.state_json, run.prompt);
+    if (checkpointState.textOnly) throw new StudioError('TEXT_UNAVAILABLE','本次纯文本授权已结束，请在桌面重新发送。');
     this.requireTeamLease(checkpointState.teamFileScope);
     const linked = this.nativeSessionsForProject(projectId).length > 0;
     if (linked || checkpointState.sessionRecipients || checkpointState.sessionTargetMemberId) {
@@ -3843,6 +3871,7 @@ export class Workflow {
     const stored = this.getCheckpoint(runId);
     const existingRow = stored ?? this.legacyCheckpointRow(projectId, runId, run.prompt);
     const checkpointState = parseCheckpointState(existingRow.state_json, run.prompt);
+    if (checkpointState.textOnly) throw new StudioError('TEXT_UNAVAILABLE','本次纯文本授权已结束，请在桌面重新发送。');
     this.requireTeamLease(checkpointState.teamFileScope);
     this.assertRunReviewer(checkpointState, reviewer);
     if (checkpointState.checkMode !== 'self' && !reviewer) throw new StudioError('REVIEWER_REQUIRED', '请恢复此轮使用的项目审查员。');
@@ -4078,6 +4107,7 @@ export class Workflow {
     checkpointState: RunCheckpointState,
     cloud?: CloudRun,
     resuming = false,
+    textGrant?: TextGrant,
   ) {
     if (checkpointState.reviewerAtStart === null) reviewer = undefined;
     const db = this.studio.store.db;
@@ -4158,7 +4188,7 @@ export class Workflow {
     this.activeRuns.set(id, activeHandle);
     armDeadline();
     const isDbClosed = (err: unknown) => err instanceof Error && /database is not open/i.test(err.message);
-    void this.execute(id, projectId, prompt, general, reviewer, leaders, participants, checkpointState, cloud, stopControl, activeHandle, resuming).catch(error => {
+    void this.execute(id, projectId, prompt, general, reviewer, leaders, participants, checkpointState, cloud, stopControl, activeHandle, resuming, textGrant).catch(error => {
       if (stopControl.mode === 'deadline' || isDbClosed(error)) return;
       try {
         this.studio.store.atomic(() => {
@@ -4291,6 +4321,7 @@ export class Workflow {
       pendingApprovals: Map<string, ApprovalWaiter>;
     },
     resuming = false,
+    textGrant?: TextGrant,
   ) {
     const linkedSessions = this.nativeSessionsForProject(projectId);
     const linkedSession = linkedSessions[0];
@@ -5097,6 +5128,56 @@ export class Workflow {
 
     const activeProject = this.studio.project(projectId);
     const workDir = this.worktrees.executionPath(projectId, id) ?? activeProject.workspaceDir ?? null;
+    // No agent prompt, tool/evidence loop, attachments, automatic handoff or retry.
+    // The only context admitted here is this chat's own previous turns.
+    if (state.textOnly || textGrant) {
+      if (!textGrant || !state.textOnly || resuming || state.disallowPayg || workDir || getPolicy().level !== 'read_only'
+          || linkedSessions.length || state.teamFileScope || state.unattended || state.untrustedTrigger) {
+        throw new StudioError('TEXT_UNAVAILABLE','本次纯文本授权已失效，请在桌面重新发送。');
+      }
+      assertNotStopped();
+      const payload = state.dialogueHistory ? 'Earlier chat:\n' + state.dialogueHistory + '\n\nCurrent request:\n' + prompt : prompt;
+      const model = this.studio.accountModel(textGrant.binding);
+      const {reservation,maxAllowedOutput,estIn} = budget.reserveCall({model,member:general,project:activeProject,prompt:payload,recoveryAllowance:0,mayHandoff:false,mayUseDeepseek:false});
+      const task = startTaskRecord('general:text',null,general.id,'纯文本回复');
+      updateTaskStatus(task.taskId,'IN_PROGRESS');
+      this.push(id,null,general.id,'WORKING','单人纯文本 · 不提供文件、命令、联网或插件工具');
+      let billed = false;
+      let budgetError: StudioError | undefined;
+      try {
+        const reply = await this.studio.testMember(projectId,general.id,payload,()=>false,cloud,{
+          textGrant, binding:textGrant.binding,permissionLevel:'read_only',toolMode:'platform',runId:id,
+          signal:signalForCall(),maxAllowedOutput,
+          onCallStart:callId=>linkTaskCall(this.studio.store.db,task.taskId,callId,false),
+          onMetered:response=>{
+            billed=true;
+            // The model already billed this call. Commit the receipt before surfacing a budget error.
+            try {
+              budget.settle(reservation,{input:response.input,output:response.output,cached:response.cached,
+                provider:response.provider,model:response.modelTag},{input:estIn,output:estimateTokens(response.answer)});
+            } catch (error) {
+              if (!(error instanceof StudioError) || error.code !== 'TOKEN_BUDGET_EXCEEDED') throw error;
+              budgetError=error;
+            }
+          },
+        });
+        assertNotStopped();
+        if (budgetError) {
+          persistProgress();
+          throw new StudioError('TOKEN_BUDGET_EXCEEDED','本轮用量已超过预算，已记录用量。未重新发送。');
+        }
+        state.usedOnlyMock=false;
+        state.candidate=reply.answer.trim();
+        updateTaskStatus(task.taskId,'COMPLETED',state.candidate);
+        this.push(id,general.id,null,'TASK_DONE','纯文本回复已完成');
+        finishRun('COMPLETED',state.candidate);
+      } catch (error) {
+        if (!billed) budget.release(reservation);
+        updateTaskStatus(task.taskId,stopControl?.requested?'SKIPPED':'FAILED','纯文本请求未完成，不自动重试。');
+        throw error;
+      }
+      return;
+    }
     const integrationDir = workDir;
     const shared = state.sharedRevision && !teamPaths ? sharedNote(this.studio,projectId) : null;
     const sourceBlock = shared?.revision && shared.revision === state.sharedRevision ? sharedReference(shared) : '';

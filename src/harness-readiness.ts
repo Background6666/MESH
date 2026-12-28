@@ -40,7 +40,7 @@ export function describeAcp(provider: string, value: Availability, hostInstalled
     needs_probe: provider === dsh ? '当前构建缺少有效证据。请在账号页选择「付费实测」。普通刷新免费，不能授予权限。' : '请在「Agent 检测」为 MESH-Probe 中的当前构建运行实测。普通检测不消耗额度，也不授予权限。',
     ready: canWriteBack ? '' : 'MESH-Probe 已通过只读检测，项目写回仍需完整实测和项目授权。',
   })[runtimeState];
-  const runtimeReason = [hostCatalogAvailable && !canReadOnly ? 'Windows 端仅提供模型目录。' : '',value.reason,nextAction]
+  const runtimeReason = [hostCatalogAvailable && !canReadOnly ? 'Windows 的 ACP 只列出模型。以下状态仅适用于工具任务，纯文本通道单独检测。' : '',value.reason,nextAction]
     .filter(Boolean).join(' ');
   return { runtimeState, runtimeReason, runtimeLevel, canReadOnly, canWriteBack, hostCatalogAvailable, nextAction,
     billingType: provider === dsh ? 'payg' : 'subscription', allowedWhenPaygDisabled: provider !== dsh,

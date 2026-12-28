@@ -61,6 +61,7 @@ import { setAcpHarnessRoute, setNativeHarnessRoute } from './harness-route.ts';
 import type { AcpHarnessRoute } from './harness-route.ts';
 import { combineAcpRoutes, describeAcp, guardAcp } from './harness-readiness.ts';
 import { createDshHostAcpRoute, dshHostAvailable } from './dsh-host-harness.ts';
+import { dshText } from './text-channel.ts';
 import { listNativeSessions, locateNativeSession } from './native-sessions.ts';
 import type { NativeSessionCandidate } from './native-sessions.ts';
 import { matchProjectByQuery } from './handoff-context.ts';
@@ -75,7 +76,7 @@ async function enableHarnessRoute() {
   setAcpHarnessRoute(null);
   harnessRuntime = null;
   const distro = agentSandboxDistro();
-  // The Windows DSH may only provide a catalog. All invocations require the isolated runtime.
+  // Windows ACP is catalog-only. Model-only chat has a separate driver with no agent runtime.
   const hostDsh = dshHostAvailable() ? createDshHostAcpRoute() : null;
   let sandboxAcp: AcpHarnessRoute | null = null;
   if (distro) {
@@ -134,7 +135,7 @@ function agentAdapterView() {
       // runtime: what the live MESH-Probe preflight and evidence say right now. Only 'ready' means a task can run it.
       const runtime = harnessStates.get(adapter.id) ?? { state: 'unavailable', reason: '', level: 'refused' } as const;
       return { harness: { officialSource: spec.officialSource, acpArgs: spec.acpArgs ?? [], integrated: spec.integrated && adapter.invocable,
-        ...describeAcp(adapter.id, runtime, dshHostAvailable()) } };
+        ...describeAcp(adapter.id, runtime, dshHostAvailable()), ...textSummary(adapter.id) } };
     })() : {}) })), errors: agentAdapterErrors };
 }
 
@@ -145,7 +146,7 @@ function harnessSummary(check: AgentCheck) {
   const id = check.provider;
   const state = harnessStates.get(id);
   if (!state) return {};
-  const harness = describeAcp(id, state, dshHostAvailable());
+  const harness = {...describeAcp(id, state, dshHostAvailable()), ...textSummary(id)};
   // Keep the inventory and its historical evidence, but never report a stale grant as usable.
   return { harness, probeNotice: agentProbeNotice(id), uses: {
     chat: check.uses.chat && harness.canReadOnly,
@@ -154,9 +155,17 @@ function harnessSummary(check: AgentCheck) {
   }};
 }
 let harnessStatesAt = 0;
+let textModels:string[] = [];
+function textSummary(id:string) {
+  return id === 'deepseek-harness' ? {textOnly:{models:textModels, available:textModels.length>0,
+    requiresPayg:true, localOnly:true, tools:false, workspace:false}} : {};
+}
 async function refreshHarnessStates(force = false) {
   // A preflight is a WSL round trip; the panel re-reads at most every 30 s unless a check was just run.
   if (!force && Date.now() - harnessStatesAt < 30_000 && harnessStates.size) return;
+  const driver = studio.textDrivers.get('deepseek-harness');
+  textModels = driver && studio.accounts.list().some(a=>a.providerId==='deepseek-harness' && a.status==='connected')
+    ? await driver.catalog().catch(()=>[]) : [];
   for (const id of harnessProviders) {
     try {
       const found = await harnessAvailability(id);
@@ -1424,6 +1433,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
       }
     } else if (req.method === 'POST') {
       const input = await body(req);
+      if (input.textOnly !== undefined && (typeof input.textOnly !== 'boolean' ||
+          input.textOnly && (!local || !/^\/api\/projects\/[a-f0-9-]+\/runs$/.test(path)))) {
+        throw new StudioError('TEXT_UNAVAILABLE','纯文本请求仅支持本机桌面新消息。');
+      }
       // Linked conversations accept remote pause/stop, but continuing work or changing its inputs requires the host.
       if (!local) {
         const write = path.match(/^\/api\/(?:mobile\/)?projects\/([a-f0-9-]+)\/(runs(?:\/.*)?|approvals\/.*|dispatch|rules(?:\/.*)?)$/);
@@ -1720,7 +1733,18 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
           Object.assign(dispatchOptions, { sessionTargetMemberId: input.sessionTargetMemberId });
         }
         if (billingConsent(runs[1], input, local) === false || (input.allowPayg !== true && workflow.nativeSessionsForProject(runs[1]).length)) dispatchOptions.disallowPayg = true;
-        const runId = workflow.start(runs[1], (input.prompt ?? input.text) as string, input.previousId as string | undefined, input.externalConsent as { providers?: unknown; limit?: unknown } | undefined, dispatchOptions);
+        const textOnly = input.textOnly === true;
+        if (textOnly) {
+          if (!local) throw new StudioError('MOBILE_HOST_ACCESS_DENIED','此通道仅供本机桌面单人聊天。');
+          if (input.allowPayg !== true || dispatchOptions.disallowPayg) {
+            throw new StudioError('PAYG_CONFIRM_REQUIRED','请单独确认本次纯文本调用的按量费用。');
+          }
+          if (input.allowHostWide || input.allowNativeSubagents || input.autoWorktree || input.requirePlanApproval
+              || input.customPolicy || input.toolMode && input.toolMode !== 'platform') {
+            throw new StudioError('TEXT_UNAVAILABLE','纯文本模式不能携带工具或工作区权限。');
+          }
+        }
+        const runId = workflow.start(runs[1], (input.prompt ?? input.text) as string, input.previousId as string | undefined, input.externalConsent as { providers?: unknown; limit?: unknown } | undefined, dispatchOptions, null, textOnly ? {accountId:input.textAccountId,modelId:input.textModelId} : undefined);
         blockerHub.syncAndBroadcast({ reason: 'run_started', projectId: runs[1], runId });
         return json(res, { id: runId }, 202);
       }
@@ -2116,6 +2140,10 @@ export function startDesktop(options: {
       app.off('error', fail);
       try {
         studio = new Studio(resolve(stateDir, options.databaseName ?? 'studio.sqlite'), options.adapters, { root: stateDir, services: options.accountServices });
+        textModels = [];
+        if (!options.agentCheckDeps && !options.adapters?.['deepseek-harness'] && dshHostAvailable()) {
+          studio.textDrivers.set('deepseek-harness',dshText);
+        }
         browserAgent = new BrowserAgent({ allowedTestOrigin: options.browserTestOrigin,
           projectExists: id => Boolean(studio.store.project(id)) });
         workflow = new Workflow(studio, { browserAgent });

@@ -1891,6 +1891,7 @@ function createLiveAdapter(onChange) {
       const deadlineMinutes = runMeta?.deadlineMinutes ?? null;
       return {
         id: row.id, round: data.runs.length - index, prompt: row.prompt, startedAt: row.started, status: stateStatus,
+        textOnly: !!runMeta?.textOnly,
         restartTarget: runMeta?.restartTarget ?? null,
         hasDirectEvent: runEvents.some(e => e.kind === 'SESSION_DIRECT'),
         reviewStatus: row.state === 'APPROVED' ? 'approved' : row.state === 'REJECTED' ? 'rejected' : 'unreviewed',
@@ -2339,6 +2340,7 @@ function createLiveAdapter(onChange) {
         ...(input.sessionTargetMemberId ? { sessionTargetMemberId: input.sessionTargetMemberId } : {}),
         ...(typeof input.allowPayg === 'boolean' ? { allowPayg: input.allowPayg } : {}),
         ...(input.disallowPayg === true ? { disallowPayg:true } : {}),
+        ...(input.textOnly === true ? {textOnly:true,textModelId:input.textModelId,textAccountId:input.textAccountId} : {}),
         ...(input.toolMode ? { toolMode: input.toolMode } : {}),
         ...(input.allowNativeSubagents !== undefined ? { allowNativeSubagents: Boolean(input.allowNativeSubagents) } : {}),
         ...(input.allowHostWide === true ? { allowHostWide: true } : {}),

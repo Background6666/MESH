@@ -1,6 +1,6 @@
 # MESH Desktop Beta
 
-**Windows source preview · v1.8.29-beta.1**
+**Windows source preview · v1.8.30-beta.1**
 
 MESH is a local workspace for coordinating AI agents on Windows. Give a task to one agent or a team, see what each member did, and review the results. If a run stalls, you can pause it, replace a member, or pick it up again after a restart.
 
@@ -10,9 +10,13 @@ Open **Accounts → Claude Code → Refresh models**. MESH reads the signed-in c
 
 ### DeepSeek Harness
 
-The Accounts panel now shows the Windows model catalog, isolated runtime status, read-only access and write-back access separately. A free recheck refreshes the installation status and existing evidence. It sends no prompt. MESH also verifies the exact ACP model selection before sending a request.
+For text chat, sign in to DeepSeek Harness on Windows, refresh the model list and select a supported `deepseek-account/` model. Create a single-member chat without a working directory. Select **Read only**, **Auto** or **Fast Direct**, and the default review setting. Confirm billing for each message. MESH sends the message and recent chat history to the selected model once. This path provides no tools, shell, project files, automatic retry or account fallback. Resend interrupted messages manually.
 
-The [default DeepSeek Harness service](https://www.deepseek.com/en/harness/terms-of-use/) can spend Open Platform credit, including for text-only replies. MESH treats DSH as metered, including connections saved as subscriptions by previous versions. When metered use is disabled, MESH rejects these requests before starting a run. The desktop now offers a separate paid check with seven isolation probes. Confirming that check does not authorize a task, and confirming a task does not authorize a paid check. Both still require the isolated runtime. The paid task prompt also works for a project with a single agent.
+Local desktop integrations can check `harness.textOnly` in `GET /api/agent-adapters`. With explicit per-message consent, use `POST /api/projects/<id>/runs` with `prompt`, `textOnly: true`, `allowPayg: true`, `permissionLevel: "read_only"`, and the confirmed `textAccountId` and `textModelId`. A changed binding is rejected. This option does not grant project, mobile or remote tool access.
+
+The Accounts panel shows the Windows model catalog, isolated runtime status, read-only access and write-back access separately. A free recheck refreshes the installation status and existing evidence. It sends no prompt. MESH also verifies the exact ACP model selection before sending a request.
+
+The [default DeepSeek Harness service](https://www.deepseek.com/en/harness/terms-of-use/) can spend Open Platform credit, including for text-only replies. MESH treats DSH as metered, including connections saved as subscriptions by previous versions. When metered use is disabled, MESH rejects these requests before starting a run. The desktop now offers a separate paid check with seven isolation probes. Confirming that check does not authorize a task, and confirming a task does not authorize a paid check. The probes and ACP tool tasks still require the isolated runtime. The separate local text channel works without it.
 
 ## Quick start
 
@@ -41,7 +45,7 @@ For Codex on Windows, choose the ChatGPT subscription you use in MESH-Probe. Sig
 
 For local Claude Code development, use a Git workspace and select workspace permission. MESH checks that Windows and the isolated CLI use the same Claude subscription and organization. The verified Linux build runs on a copy. Install `bubblewrap` and `socat` inside your dedicated MESH-Probe environment before using native shell commands. The Windows host and team runner keep their own grants. Existing linked conversations stay in platform mode.
 
-The Accounts panel checks for client version and file changes without sending model requests. Live probes require separate confirmation and can consume subscription quota or metered credit. A changed build needs fresh evidence. The panel distinguishes the host permission from native project readiness. Grok Build uses text and MESH tools. Local DeepSeek Harness discovery permits model listing only. Native DeepSeek Harness and MiniMax Code tasks require verified isolated ACP builds.
+The Accounts panel checks for client version and file changes without sending model requests. Live probes require separate confirmation and can consume subscription quota or metered credit. A changed build needs fresh evidence. The panel distinguishes the host permission from native project readiness. Grok Build uses text and MESH tools. The Windows ACP discovery route for DeepSeek Harness only lists models. Text chat uses a separate model service from the installed desktop client. Native DeepSeek Harness and MiniMax Code tasks require verified isolated ACP builds.
 
 ### Run without installing
 

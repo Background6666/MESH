@@ -35,14 +35,15 @@ export function readonlyKey(scope: unknown, prompt: string, envelope: string, ba
   return createHash('sha256').update(JSON.stringify([scope,body])).digest('hex');
 }
 
-export function plainAnswer(text: string, reply?: ModelResponse): boolean {
+export function plainAnswer(text: string, reply?: ModelResponse, textChat = false): boolean {
   if (typeof text !== 'string' || !text.trim() || text.length > 96_000) return false;
   if (reply && ((reply.toolMode ?? 'platform') !== 'platform' || reply.sessionId || reply.sessionResumed
     || reply.toolCallIds?.length)) return false;
   const message = reply?.assistantMessage;
   if (message && (message.role !== 'assistant' || typeof message.content !== 'string' || message.content.trim() !== text.trim()
     || Object.keys(message).some(field => !['role', 'content', 'reasoning_content'].includes(field)))) return false;
-  return !/STUDIO_|<<<|>>>|<\s*(?:tool[_-]?(?:call|use)|function[_-]?call|invoke\b|[｜|]{2}DSML)/iu.test(text)
+  // A text-only coding answer can contain JavaScript unsigned shifts. Keep the cache stricter.
+  return (textChat || !text.includes('>>>')) && !/STUDIO_|<<<|<\s*(?:tool[_-]?(?:call|use)|function[_-]?call|invoke\b|[｜|]{2}DSML)/iu.test(text)
     && !/["'](?:tool_?calls?|tool_?use|function_?call)["']\s*:|["']type["']\s*:\s*["'](?:tool_use|tool_call|function_call)["']/iu.test(text);
 }
 

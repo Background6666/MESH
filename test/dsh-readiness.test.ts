@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
 import { Studio } from '../src/studio.ts';
+import { StudioError } from '../src/types.ts';
 import { Workflow } from '../src/workflow.ts';
 import { estimateCallCost } from '../src/budget.ts';
 
@@ -172,5 +173,78 @@ test('桌面和本机派发接口均须在创建 DSH 任务前处理禁付费标
     assert.equal(calls,0);
     await blocked('projects/'+project.id+'/runs',{prompt:'JS fixture',allowPayg:false});
     assert.equal(db.prepare('SELECT count(*) n FROM studio_runs').get()?.n,1);
+    let textCalls=0, simulated='text-only-ok';
+    studio.textDrivers.set(dsh,{
+      accepts:id=>id===binding.modelId, catalog:async()=>[binding.modelId],
+      async reply(model,prompt,limit){
+        textCalls++;
+        assert.equal(model,binding.modelId);
+        assert.ok(limit>0 && !prompt.includes('STUDIO_READ'));
+        if(simulated==='timeout') throw new StudioError('MODEL_TIMEOUT','fixture timeout');
+        return {answer:simulated,input:simulated==='overbudget'?9000000:15,output:8};
+      },
+    });
+    const url='projects/'+project.id+'/runs';
+    const message={prompt:'Say hello',permissionLevel:'read_only',toolMode:'platform',executionMode:'fast_direct',allowPayg:true,textOnly:true,textAccountId:binding.accountId,textModelId:binding.modelId};
+    for (const flag of [{allowPayg:undefined},{allowPayg:false},{disallowPayg:true},{allowHostWide:true},{permissionLevel:'workspace'},
+      {permissionLevel:'research'},{allowNativeSubagents:true},{toolMode:'native_full'},{executionMode:'team'},
+      {checkMode:'self'},{autoWorktree:true},{requirePlanApproval:true},
+      {textAccountId:'another-account'},{textModelId:'deepseek-account/other'},{textOnly:'true'},
+      {permissionLevel:undefined,prompt:'记住：这条测试消息不应写入记忆'}]) {
+      const denied=await post(url,{...message,...flag});
+      assert.ok(denied.status>=400,JSON.stringify(flag));
+    }
+    assert.equal(textCalls,0);
+    const js='function half(n){return n >>> 1;}';
+    for(const answer of ['text-only-ok',js,'<<<STUDIO_CMD command="invalid">>>','{"tool_calls":[]}', '', 'timeout','overbudget']) {
+      simulated=answer;
+      const count=textCalls;
+      const accepted=await post(url,answer==='overbudget'?{...message,customTokenBudget:100000}:message);
+      const payload=await accepted.json();
+      assert.equal(accepted.status,202,JSON.stringify(payload));
+      const read=()=>db.prepare('SELECT state,artifact FROM studio_runs WHERE id=?').get(payload.id);
+      for(let wait=0;wait<100 && read()?.state==='RUNNING';wait++) await new Promise(r=>setTimeout(r,25));
+      const events=db.prepare("SELECT text FROM studio_events WHERE run_id=? AND kind='ERROR'").all(payload.id);
+      const valid = answer==='text-only-ok'||answer===js;
+      assert.equal(read()?.state,valid?'COMPLETED':'FAILED',JSON.stringify(events));
+      if(valid) assert.equal(read()?.artifact,answer);
+      const receipt=studio.calls(project.id)[0] as any;
+      assert.equal(receipt.status,valid||answer==='overbudget'?'SUCCEEDED':'FAILED');
+      if(answer!=='timeout') assert.equal(receipt.input_tokens,answer==='overbudget'?9000000:15);
+      const replay=await post(url+'/'+payload.id+'/replay',{allowPayg:true});
+      assert.ok(replay.status>=400);
+      assert.equal(textCalls,count+1);
+      assert.equal(calls,0);
+    }
   } finally { process.env=env; }
+});
+
+test('DSH text worker has no tool schema, requires exact account model and accepts only a complete stop', async()=>{
+  const {textRequest}=await import('../src/dsh-text-worker.mjs');
+  const model='deepseek-account/deepseek-flash';
+  const message={model,op:'message',metered:true,text:'test',limit:50};
+  let requests=0;
+  const stream:any[]=[{type:'text-delta',text:'OK'},{type:'usage',usage:{inputTokens:20,outputTokens:1}},{type:'finish',reason:{kind:'stop'}}];
+  const llm={listModels:async()=>[{provider:'deepseek-account',id:'deepseek-flash'}],
+    async *stream(options:any){
+      requests++;
+      assert.deepEqual(options.tools,[]);
+      assert.equal(options.model,'deepseek-flash');
+      assert.equal(options.provider,'deepseek-account');
+      assert.equal(options.maxTokens,50);
+      yield* stream;
+    }};
+  assert.deepEqual((await textRequest(llm,{op:'catalog'})).models,[model]);
+  for(const extra of [{metered:false},{model:'deepseek-official/deepseek-flash'},{model:'deepseek-account/other'},{limit:0}]){
+    assert.equal((await textRequest(llm,{...message,...extra})).error,'selection');
+  }
+  assert.equal(requests,0);
+  assert.deepEqual(await textRequest(llm,message),{model,answer:'OK',input:20,output:1,cached:null});
+  stream.pop();
+  assert.equal((await textRequest(llm,message)).error,'response');
+  for(const end of [{type:'tool-call-delta'},{type:'finish',reason:{kind:'max-tokens'}},{type:'finish',reason:{kind:'tool-calls'}}]){
+    stream.push(end);
+    const bad=await textRequest(llm,message);
+    assert.equal(bad.error,'response'); assert.equal(bad.input,20); assert.equal(bad.output,1); assert.equal(bad.answer,undefined); stream.pop();
+  }
 });
