@@ -82,6 +82,13 @@ const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 const string = (value: unknown, length: number) => typeof value === 'string' ? value.trim().slice(0, length) : '';
 const isBillingApi = (provider: Provider) => provider.endsWith('-api');
 // ACP harnesses sign in once inside MESH-Probe; every MESH connection to one shares that sign-in and its plan.
+// Older releases saved DSH as a subscription. Correct the in-memory view without migrating credentials or user data.
+function readAccount(details: unknown): Account {
+  const account = JSON.parse(String(details)) as Account;
+  if (account.providerId === 'deepseek-harness') account.billingType = 'payg';
+  return account;
+}
+
 const harnessQuotaPool = (provider: Provider) => provider + ':mesh-probe';
 
 function apiBillingType(provider: Provider, requested: unknown): BillingType {
@@ -247,14 +254,14 @@ export class Accounts {
 
   list(): Account[] {
     return [primaryBuiltin, ...this.store.db.prepare('SELECT details FROM account_connections ORDER BY rowid')
-      .all().map(row => JSON.parse(String(row.details)) as Account)];
+      .all().map(row => readAccount(row.details))];
   }
 
   get(id: string): Account {
     if (id === primaryBuiltin.id) return primaryBuiltin;
     const row = this.store.db.prepare('SELECT details FROM account_connections WHERE id=?').get(id);
     if (!row) throw new StudioError('ACCOUNT_NOT_FOUND', '找不到此账号连接。');
-    return JSON.parse(String(row.details));
+    return readAccount(row.details);
   }
 
   private save(account: Account, credential?: string | null) {
@@ -331,7 +338,7 @@ export class Accounts {
     const account: Account = {
       id, providerId: provider, alias: requiredText(input.alias as string, '账号简称', 60),
       ownerName: string(input.ownerName, 80), maskedEmail: maskedEmail(string(input.email, 254)),
-      googleAvatarUrl: null, status: 'reauth_needed', billingType: provider === 'ollama' ? 'local' : isBillingApi(provider) ? apiBillingType(provider, input.billingType) : 'subscription',
+      googleAvatarUrl: null, status: 'reauth_needed', billingType: provider === 'ollama' ? 'local' : isBillingApi(provider) ? apiBillingType(provider, input.billingType) : provider === 'deepseek-harness' ? 'payg' : 'subscription',
       quotaPoolId: shared ? `${provider}:windows-user` : provider === 'ollama' ? `ollama:${port}`
         : isHarnessProvider(provider) ? harnessQuotaPool(provider) : `${provider}:pending`,
       models: [], unavailableModels: [], ...(userNote ? { userNote } : {}), ...(provider === 'ollama' ? { port } : {}),
@@ -984,7 +991,7 @@ export class Accounts {
       } : {
         id: randomUUID(), providerId: provider, alias: this.defaultAliasFor(provider),
         ownerName: 'MESH-Probe', maskedEmail: '', googleAvatarUrl: null, status: 'connected',
-        billingType: 'subscription', quotaPoolId: harnessQuotaPool(provider), models, unavailableModels: [], authNote: found.method,
+        billingType: provider === 'deepseek-harness' ? 'payg' : 'subscription', quotaPoolId: harnessQuotaPool(provider), models, unavailableModels: [], authNote: found.method,
       });
       this.backfillLegacyBindings();
       const session: LoginSession = {

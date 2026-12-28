@@ -1,3 +1,4 @@
+import { defaultsToPayg } from './types.ts';
 import { inspectSessions, saveSharedNote, startLinkedDevelopment } from './session-board.ts';
 import { accountReadiness } from './account-readiness.ts';
 import { checkClaudeProjectRuntime, checkCodexProjectRuntime, codexProjectGate, requireConnectedCodex, localProjectGate, withProjectStatus } from './project-native.ts';
@@ -48,8 +49,8 @@ import { MobileLink } from './mobile-link.ts';
 import type { MobileSession } from './mobile-bridge.ts';
 import { platformVersion } from './runtime-context.ts';
 import { compatiblePresets } from './api-presets.ts';
-import { AgentChecks, agentAdapters, agentProbeNotice, harnessProbeNotice, loadAgentAdapterConfig, localAgentGate, probeSpendsQuota, unregisterConfigAdapters } from './agent-check.ts';
-import type { AgentCheckDeps } from './agent-check.ts';
+import { AgentChecks, agentAdapters, agentProbeNotice, loadAgentAdapterConfig, localAgentGate, probeSpendsQuota, unregisterConfigAdapters } from './agent-check.ts';
+import type { AgentCheck, AgentCheckDeps } from './agent-check.ts';
 import { agentSandboxDistro } from './agent-sandbox-config.ts';
 import { SelfUpdate, findInstall } from './self-update.ts';
 import { localDirectorChat, directorCatalog } from './local-director.ts';
@@ -58,6 +59,7 @@ import { Reminders } from './reminders.ts';
 import { HARNESS_SPECS, HarnessRuntime } from './agent-harness.ts';
 import { setAcpHarnessRoute, setNativeHarnessRoute } from './harness-route.ts';
 import type { AcpHarnessRoute } from './harness-route.ts';
+import { combineAcpRoutes, describeAcp, guardAcp } from './harness-readiness.ts';
 import { createDshHostAcpRoute, dshHostAvailable } from './dsh-host-harness.ts';
 import { listNativeSessions, locateNativeSession } from './native-sessions.ts';
 import type { NativeSessionCandidate } from './native-sessions.ts';
@@ -73,8 +75,7 @@ async function enableHarnessRoute() {
   setAcpHarnessRoute(null);
   harnessRuntime = null;
   const distro = agentSandboxDistro();
-  // Host-native DeepSeek Harness: use the DSH installed on this Windows host through its official ACP server when
-  // MESH-Probe is not configured (or alongside it). Each call creates its own DSH session on the authorized cwd.
+  // The Windows DSH may only provide a catalog. All invocations require the isolated runtime.
   const hostDsh = dshHostAvailable() ? createDshHostAcpRoute() : null;
   let sandboxAcp: AcpHarnessRoute | null = null;
   if (distro) {
@@ -98,21 +99,9 @@ async function enableHarnessRoute() {
     setNativeHarnessRoute(runtime.route());
     sandboxAcp = runtime.acpRoute();
   }
-  if (hostDsh) {
-    const sandbox = sandboxAcp;
-    // A local catalog does not authorize a model call. A checked ACP session must stay on its sandbox.
-    const useCatalog = (provider: string) => provider === 'deepseek-harness' && !agentChecks.probeEvidence(provider);
-    setAcpHarnessRoute({
-      availability: (provider, signal) => !sandbox || useCatalog(provider) ? hostDsh.availability(provider, signal) : sandbox.availability(provider, signal),
-      catalog: (provider, signal) => !sandbox || useCatalog(provider) ? hostDsh.catalog(provider, signal) : sandbox.catalog(provider, signal),
-      run: (provider, input) => {
-        if (!sandbox) throw new StudioError('HARNESS_DENIED', '未配置经过验证的项目隔离环境。');
-        return sandbox.run(provider, input);
-      },
-    });
-  } else if (sandboxAcp) {
-    setAcpHarnessRoute(sandboxAcp);
-  }
+  setAcpHarnessRoute(hostDsh ? combineAcpRoutes(sandboxAcp, hostDsh, provider => Boolean(agentChecks.probeEvidence(provider))) : sandboxAcp);
+  harnessStates.clear();
+  harnessStatesAt = 0;
   if (harnessRuntime) await harnessRuntime.warm(['codex', 'claude-code', ...configuredAgentProviders().filter(isHarnessProvider)]);
 }
 
@@ -143,26 +132,38 @@ function agentAdapterView() {
     ...(adapter.kind === 'harness' && Object.hasOwn(HARNESS_SPECS, adapter.id) ? (() => {
       const spec = HARNESS_SPECS[adapter.id as keyof typeof HARNESS_SPECS];
       // runtime: what the live MESH-Probe preflight and evidence say right now. Only 'ready' means a task can run it.
-      const runtime = harnessStates.get(adapter.id) ?? { state: 'unavailable', reason: '' };
+      const runtime = harnessStates.get(adapter.id) ?? { state: 'unavailable', reason: '', level: 'refused' } as const;
       return { harness: { officialSource: spec.officialSource, acpArgs: spec.acpArgs ?? [], integrated: spec.integrated && adapter.invocable,
-        runtimeState: runtime.state, runtimeReason: runtime.reason } };
+        ...describeAcp(adapter.id, runtime, dshHostAvailable()) } };
     })() : {}) })), errors: agentAdapterErrors };
 }
 
 // Live MESH-Probe status of each ACP harness, refreshed before the adapter view is served. Without a registered route
 // (no MESH-Probe configured) every harness is 'unavailable'; nothing is started on the host to find out.
-const harnessStates = new Map<string, { state: string; reason: string }>();
+const harnessStates = new Map<string, Awaited<ReturnType<typeof harnessAvailability>>>();
+function harnessSummary(check: AgentCheck) {
+  const id = check.provider;
+  const state = harnessStates.get(id);
+  if (!state) return {};
+  const harness = describeAcp(id, state, dshHostAvailable());
+  // Keep the inventory and its historical evidence, but never report a stale grant as usable.
+  return { harness, probeNotice: agentProbeNotice(id), uses: {
+    chat: check.uses.chat && harness.canReadOnly,
+    boss: check.uses.boss && harness.canReadOnly,
+    execute: check.uses.execute && harness.canWriteBack,
+  }};
+}
 let harnessStatesAt = 0;
 async function refreshHarnessStates(force = false) {
   // A preflight is a WSL round trip; the panel re-reads at most every 30 s unless a check was just run.
   if (!force && Date.now() - harnessStatesAt < 30_000 && harnessStates.size) return;
-  harnessStatesAt = Date.now();
   for (const id of harnessProviders) {
     try {
       const found = await harnessAvailability(id);
-      harnessStates.set(id, { state: found.state, reason: found.reason });
-    } catch { harnessStates.set(id, { state: 'sandbox', reason: '' }); }
+      harnessStates.set(id, found);
+    } catch { harnessStates.set(id, { state: 'sandbox', reason: '', level: 'refused' }); }
   }
+  harnessStatesAt = Date.now();
 }
 
 const publicDir = fileURLToPath(new URL('../web/', import.meta.url));
@@ -266,6 +267,8 @@ function parseDispatchOptions(input: Record<string, unknown>, context: { local: 
     ...(input.customPolicy !== undefined ? { customPolicy: input.customPolicy as CustomPermissionPolicy | null } : {}),
     ...(budgetTier !== undefined ? { budgetTier } : {}),
     ...(customTokenBudget !== undefined ? { customTokenBudget } : {}),
+    // Preserve explicit cost restrictions on loopback too, including contradictory requests.
+    ...(input.disallowPayg === true || input.allowPayg === false ? {disallowPayg:true} : {}),
     ...(input.toolMode === undefined ? {} : { toolMode: normalizeToolMode(input.toolMode) }),
     ...(input.executionMode === 'fast_direct' || input.executionMode === 'team' || input.executionMode === 'auto' || input.executionMode === 'smart'
       ? { executionMode: input.executionMode as 'auto' | 'fast_direct' | 'team' | 'smart' } : {}),
@@ -297,7 +300,27 @@ function isMemberPayg(projectId: string, memberId: string): boolean {
       return false;
     }
   }
-  return Boolean(studio.store.model(member.modelId)?.provider.endsWith('-api'));
+  return defaultsToPayg(studio.store.model(member.modelId)?.provider);
+}
+
+// Older desktop clients believed DSH was flat-rate. Absence of consent must not spend their balance.
+function hasDshMember(projectId: string): boolean {
+  return studio.members(projectId).some(member => {
+    const binding = studio.accounts.binding(member.id)?.primary;
+    return (binding?.providerId ?? studio.store.model(member.modelId)?.provider) === 'deepseek-harness';
+  });
+}
+
+function billingConsent(projectId: string, input: Record<string, unknown>, local: boolean): boolean | undefined {
+  if (input.disallowPayg === true || input.allowPayg === false) return false;
+  if (input.allowPayg === true) return true;
+  return local && !hasDshMember(projectId) ? undefined : false;
+}
+
+// A local resume may tighten but never silently relax the saved checkpoint policy.
+function resumeConsent(projectId: string, input: Record<string, unknown>, local: boolean) {
+  const allowed = billingConsent(projectId, input, local);
+  return local && allowed === true ? undefined : allowed;
 }
 
 function projectHasPaygMember(projectId: string): boolean {
@@ -360,7 +383,7 @@ function pickSafeFallbackTarget(projectId: string, memberId: string, blockedProv
   for (const model of models) {
     if (model.id === member.modelId) continue;
     if (blockedProvider && model.provider === blockedProvider) continue;
-    if (model.provider.endsWith('-api') && !allowPayg) continue;
+    if (defaultsToPayg(model.provider) && !allowPayg) continue;
     return { kind: 'model', modelId: model.id };
   }
   return null;
@@ -396,7 +419,7 @@ async function resolveBlockerAction(
     throw new StudioError('NATIVE_SESSION_MISMATCH', '已关联原对话，不能换号续跑。');
   }
   const externalConsent = input.externalConsent as { providers?: unknown; limit?: unknown } | undefined;
-  const allowPayg = input.allowPayg === true;
+  const allowPayg = input.disallowPayg !== true && input.allowPayg === true;
   let result: unknown = null;
 
   if (typedAction === 'approve') {
@@ -408,12 +431,12 @@ async function resolveBlockerAction(
     } else if (active.meta?.approvalType === 'plan') {
       if (!options.local) assertPaygAllowed(projectId, allowPayg, '批准执行方案');
       result = await workflow.approvePlan(projectId, runId, typeof input.feedback === 'string' ? input.feedback : undefined, {
-        allowPayg: options.local ? (input.allowPayg === true ? true : undefined) : allowPayg,
+        allowPayg: billingConsent(projectId, input, options.local),
       });
     } else if (active.meta?.approvalType === 'staffing') {
       if (!options.local) assertPaygAllowed(projectId, allowPayg, '批准增员继续执行');
       result = await workflow.decideStaffing(projectId, runId, true, {
-        allowPayg: options.local ? (input.allowPayg === true ? true : undefined) : allowPayg,
+        allowPayg: billingConsent(projectId, input, options.local),
       });
     } else {
       throw new StudioError('INVALID_ACTION', '无法识别该审批卡点类型。');
@@ -427,7 +450,7 @@ async function resolveBlockerAction(
     } else if (active.meta?.approvalType === 'staffing') {
       if (!options.local) assertPaygAllowed(projectId, allowPayg, '拒绝增员并继续执行');
       result = await workflow.decideStaffing(projectId, runId, false, {
-        allowPayg: options.local ? (input.allowPayg === true ? true : undefined) : allowPayg,
+        allowPayg: billingConsent(projectId, input, options.local),
       });
     } else if (active.meta?.approvalType === 'plan') {
       result = workflow.stop(projectId, runId);
@@ -458,7 +481,7 @@ async function resolveBlockerAction(
     if (row?.state && ['PAUSED', 'INTERRUPTED', 'STOPPED'].includes(row.state)) {
       resumedId = await workflow.resume(projectId, runId, externalConsent, {
         force: true,
-        allowPayg: options.local ? undefined : allowPayg,
+        allowPayg: resumeConsent(projectId, input, options.local),
       });
     }
     result = { budget: budgetResult, resumedId };
@@ -480,7 +503,7 @@ async function resolveBlockerAction(
     }
     if (requestedModelId) {
       const chosen = studio.store.model(requestedModelId);
-      if (chosen?.provider.endsWith('-api') && !allowPayg) {
+      if (defaultsToPayg(chosen?.provider) && !allowPayg) {
         throw new StudioError('PAYG_CONFIRM_REQUIRED', '切换到按量付费模型需要显式确认。');
       }
     }
@@ -572,20 +595,20 @@ async function resolveBlockerAction(
       const reworkRes = await workflow.rework(projectId, runId, {
         extraRounds: 1,
         feedback: typeof input.feedback === 'string' ? input.feedback : undefined,
-        allowPayg: options.local ? undefined : allowPayg,
+        allowPayg: resumeConsent(projectId, input, options.local),
       });
       result = { switchedModelId, switchedAccountId, rework: reworkRes };
     } else if (row?.state === 'FAILED') {
       const replayRes = workflow.replay(
         projectId,
         runId,
-        !options.local && !allowPayg ? { disallowPayg: true } : undefined,
+        billingConsent(projectId, input, options.local) === false ? { disallowPayg: true } : undefined,
       );
       result = { switchedModelId, switchedAccountId, replayedId: replayRes.id, resumedId: replayRes.id };
     } else if (row?.state && ['PAUSED', 'INTERRUPTED', 'STOPPED'].includes(row.state)) {
       const resumedId = await workflow.resume(projectId, runId, externalConsent, {
         force: input.force !== false,
-        allowPayg: options.local ? undefined : allowPayg,
+        allowPayg: resumeConsent(projectId, input, options.local),
       });
       result = { switchedModelId, switchedAccountId, ...(pausedFromRunning ? { paused: true } : {}), resumedId };
     } else {
@@ -1190,8 +1213,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
       if (path === '/api/agent-checks') {
         if (!local) throw new StudioError('MOBILE_HOST_ACCESS_DENIED', '请在桌面端查看执行工具检测。');
         const checks = await agentChecks.refreshFree(configuredAgentProviders());
+        if (checks.some(check => isHarnessProvider(check.provider))) await refreshHarnessStates();
         return json(res, await Promise.all(checks.map(async check => ({
-          ...await withProjectStatus(check, harnessRuntime),
+          ...await withProjectStatus(check, harnessRuntime), ...harnessSummary(check),
           ...(['claude-code', 'codex'].includes(check.provider) && harnessRuntime ? {probeNotice: agentProbeNotice(check.provider)} : {}),
         }))));
       }
@@ -1521,7 +1545,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
       const mobileDraftBrief = path.match(/^\/api\/mobile\/projects\/([a-f0-9-]+)\/draft-brief$/);
       if (mobileDraftBrief) {
         return json(res, await workflow.draftBrief(mobileDraftBrief[1], (input.prompt ?? input.text) as string, {
-          allowPayg: local ? input.allowPayg !== false : input.allowPayg === true,
+          allowPayg: billingConsent(mobileDraftBrief[1], input, local) ?? true,
         }));
       }
       const mobileDispatch = path.match(/^\/api\/mobile\/projects\/([a-f0-9-]+)\/dispatch$/);
@@ -1534,7 +1558,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
           throw new StudioError('MOBILE_MEMORY_DENIED', '请在桌面端管理长期记忆。');
         }
         const runOptions = parseDispatchOptions(input, { local });
-        if (!local && input.allowPayg !== true) runOptions.disallowPayg = true;
+        if (billingConsent(mobileDispatch[1], input, local) === false) runOptions.disallowPayg = true;
         const runId = workflow.start(
           mobileDispatch[1],
           (input.prompt ?? input.text) as string,
@@ -1561,7 +1585,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
         const resumedId = await workflow.resume(projectId, runId, input.externalConsent as { providers?: unknown; limit?: unknown } | undefined, {
           force: Boolean(input.force),
           extraTokens: typeof input.extraTokens === 'number' ? input.extraTokens : undefined,
-          allowPayg: local ? undefined : input.allowPayg === true,
+          allowPayg: resumeConsent(projectId, input, local),
         });
         blockerHub.syncAndBroadcast({ reason: 'run_resumed', projectId, runId });
         return json(res, { id: resumedId }, 202);
@@ -1593,19 +1617,22 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
         if (typeof input.provider !== 'string' || !configuredAgentProviders().includes(input.provider)) {
           throw new StudioError('INVALID_PROVIDER', '只检测已添加的执行工具。请先连接这个 AI。');
         }
-        // An ACP harness probe calls the harness's model seven times on the user's subscription (harnessProbeNotice): it
+        // An ACP harness probe calls the harness's model seven times on the vendor account: it
         // only runs when the user confirmed it in the panel (spendQuota: true). Without that, including the automatic
         // check when the panel opens, the harness is not started and only recorded evidence is shown.
         // CLI agents (Codex, Claude Code, ...) answer probes with their model too, so the same consent applies to them.
         const modelProbe = probeSpendsQuota(input.provider);
         const spendQuota = modelProbe && input.spendQuota === true;
+        if (spendQuota && input.provider === 'deepseek-harness') {
+          throw new StudioError('PAYG_CONFIRM_REQUIRED', agentProbeNotice(input.provider), {provider:input.provider, billingType:'payg'});
+        }
         const checked = await agentChecks.check(input.provider, { force: input.force === true && (!modelProbe || spendQuota), spendQuota });
-        if (modelProbe && !spendQuota) return json(res, { ...await withProjectStatus(checked, harnessRuntime),
+        if (isHarnessProvider(input.provider)) await refreshHarnessStates(true);
+        if (modelProbe && !spendQuota) return json(res, { ...await withProjectStatus(checked, harnessRuntime), ...harnessSummary(checked),
           ...(['claude-code', 'codex'].includes(input.provider) && harnessRuntime ? {probeNotice: agentProbeNotice(input.provider)} : {}) });
         // New evidence may grant or withdraw the MESH-Probe native route; re-check it live, never assume.
         if (harnessRuntime && isHarnessProvider(input.provider)) void harnessRuntime.warm([input.provider]);
-        if (isHarnessProvider(input.provider)) void refreshHarnessStates(true).catch(() => {});
-        return json(res, await withProjectStatus(checked, harnessRuntime));
+        return json(res, { ...await withProjectStatus(checked, harnessRuntime), ...harnessSummary(checked) });
       }
       if (path === '/api/accounts/login/start') return json(res, await studio.accounts.startLogin(input), 201);
       const cancelLogin = path.match(/^\/api\/accounts\/login\/([a-f0-9-]+)\/cancel$/);
@@ -1688,7 +1715,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
         if (local && typeof input.sessionTargetMemberId === 'string' && input.sessionTargetMemberId) {
           Object.assign(dispatchOptions, { sessionTargetMemberId: input.sessionTargetMemberId });
         }
-        if ((!local || workflow.nativeSessionsForProject(runs[1]).length) && input.allowPayg !== true) dispatchOptions.disallowPayg = true;
+        if (billingConsent(runs[1], input, local) === false || (input.allowPayg !== true && workflow.nativeSessionsForProject(runs[1]).length)) dispatchOptions.disallowPayg = true;
         const runId = workflow.start(runs[1], (input.prompt ?? input.text) as string, input.previousId as string | undefined, input.externalConsent as { providers?: unknown; limit?: unknown } | undefined, dispatchOptions);
         blockerHub.syncAndBroadcast({ reason: 'run_started', projectId: runs[1], runId });
         return json(res, { id: runId }, 202);
@@ -1704,7 +1731,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
       }
       const approvePlan = path.match(/^\/api\/projects\/([a-f0-9-]+)\/runs\/([a-f0-9-]+)\/approve-plan$/);
       if (approvePlan) {
-        const allowPayg = local ? (input.allowPayg === true ? true : undefined) : input.allowPayg === true;
+        const allowPayg = billingConsent(approvePlan[1], input, local);
         if (!local) assertPaygAllowed(approvePlan[1], input.allowPayg === true, '批准执行方案');
         const approvedRes = await workflow.approvePlan(approvePlan[1], approvePlan[2], typeof input.feedback === 'string' ? input.feedback : undefined, { allowPayg });
         blockerHub.syncAndBroadcast({ reason: 'plan_approved', projectId: approvePlan[1], runId: approvePlan[2] });
@@ -1712,7 +1739,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
       }
       const staffingDecision = path.match(/^\/api\/projects\/([a-f0-9-]+)\/runs\/([a-f0-9-]+)\/staffing-approval$/);
       if (staffingDecision) {
-        const allowPayg = local ? (input.allowPayg === true ? true : undefined) : input.allowPayg === true;
+        const allowPayg = billingConsent(staffingDecision[1], input, local);
         if (!local) assertPaygAllowed(staffingDecision[1], input.allowPayg === true, '处理增员审批并继续执行');
         const staffRes = await workflow.decideStaffing(staffingDecision[1], staffingDecision[2], input.approved, { allowPayg });
         blockerHub.syncAndBroadcast({ reason: 'staffing_decided', projectId: staffingDecision[1], runId: staffingDecision[2] });
@@ -1741,7 +1768,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
             : typeof input.extraRounds === 'number' ? input.extraRounds : undefined,
           feedback: typeof input.feedback === 'string' ? input.feedback : undefined,
           extraTokens: typeof input.extraTokens === 'number' ? input.extraTokens : undefined,
-          allowPayg: local ? undefined : input.allowPayg === true,
+          allowPayg: resumeConsent(reworkRun[1], input, local),
         });
         blockerHub.syncAndBroadcast({ reason: 'run_reworked', projectId: reworkRun[1], runId: reworkRun[2] });
         return json(res, reworkRes, 202);
@@ -1749,7 +1776,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
       const draftBrief = path.match(/^\/api\/projects\/([a-f0-9-]+)\/draft-brief$/);
       if (draftBrief) {
         return json(res, await workflow.draftBrief(draftBrief[1], (input.prompt ?? input.text) as string, {
-          allowPayg: local ? input.allowPayg !== false : input.allowPayg === true,
+          allowPayg: billingConsent(draftBrief[1], input, local) ?? true,
         }));
       }
       const voiceCorrect = path.match(/^\/api\/projects\/([a-f0-9-]+)\/voice-correct$/);
@@ -1849,7 +1876,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
         const resumedId = await workflow.resume(projectId, targetRunId, input.externalConsent as { providers?: unknown; limit?: unknown } | undefined, {
           force: Boolean(input.force),
           extraTokens: typeof input.extraTokens === 'number' ? input.extraTokens : undefined,
-          allowPayg: input.allowPayg === true,
+          allowPayg: input.disallowPayg !== true && input.allowPayg === true,
           autoFailover,
         });
         blockerHub.syncAndBroadcast({ reason: 'run_resumed', projectId, runId: targetRunId });
@@ -1863,7 +1890,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
         const resumedId = await workflow.resume(resumeRun[1], resumeRun[2], input.externalConsent as { providers?: unknown; limit?: unknown } | undefined, {
           force: Boolean(input.force),
           extraTokens: typeof input.extraTokens === 'number' ? input.extraTokens : undefined,
-          allowPayg: local ? undefined : input.allowPayg === true,
+          allowPayg: resumeConsent(resumeRun[1], input, local),
           autoFailover: input.autoFailover === true,
         });
         blockerHub.syncAndBroadcast({ reason: 'run_resumed', projectId: resumeRun[1], runId: resumeRun[2] });
@@ -1913,7 +1940,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
         const linked = workflow.nativeSessionsForProject(replayRun[1]).length > 0;
         if (linked && !local) throw new StudioError('MOBILE_HOST_ACCESS_DENIED', '已有 AI 对话须从本机桌面端接续。');
         const runOptions: RunOptions = {
-          ...(linked ? { disallowPayg: input.allowPayg !== true } : {}),
+          ...(billingConsent(replayRun[1],input,local) === false ? {disallowPayg:true} : linked ? { disallowPayg: input.allowPayg !== true } : {}),
           ...(typeof input.autoWorktree === 'boolean' ? { autoWorktree: input.autoWorktree } : {}),
           ...(typeof input.permissionLevel === 'string' ? { permissionLevel: input.permissionLevel as PermissionLevel } : {}),
           ...(input.customPolicy !== undefined ? { customPolicy: input.customPolicy as CustomPermissionPolicy | null } : {}),
@@ -2024,6 +2051,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
     if (!(error instanceof StudioError)) return json(res, { error: '操作失败，请查看本地日志。' }, 500);
     if (error.code === 'SKILL_NOT_FOUND' || error.code === 'BLOCKER_NOT_FOUND') return json(res, { error: error.message, code: error.code }, 404);
     if (error.code === 'PROJECT_EDIT_CONFLICT') return json(res, { error: error.message, code: error.code }, 409);
+    if (error.code === 'PAYG_CONFIRM_REQUIRED' && error.meta?.provider === 'deepseek-harness') {
+      return json(res, { error: error.message, code:error.code, provider:'deepseek-harness', billingType:'payg', stage:'billing' }, 403);
+    }
     if (error.code === 'MOBILE_HOST_ACCESS_DENIED' || error.code === 'PAYG_CONFIRM_REQUIRED' || error.code === 'READ_ONLY_DENIED' || error.code === 'MOBILE_MEMORY_DENIED') return json(res, { error: error.message, code: error.code }, 403);
     const runNotFound = ['RUN_NOT_FOUND', 'PROJECT_NOT_FOUND'].includes(error.code);
     const worktreeRequest = /\/runs\/[^/]+\/worktree(?:\/(?:preview|merge|preserve|discard))?(?:\?|$)/.test(req.url || '');
@@ -2096,12 +2126,14 @@ export function startDesktop(options: {
         loadConfiguredAdapters();
         agentChecks = new AgentChecks(studio.store.db, options.agentCheckDeps);
         // The inventory caches by file identity, so re-check on use even immediately after upgrades.
-        studio.agentGate = localAgentGate(agentChecks, 0);
+        studio.agentGate = guardAcp(localAgentGate(agentChecks, 0), harnessAvailability, dshHostAvailable);
         reminders = new Reminders(studio.store.db);
         const stopServices = () => {
           iteration?.close();
           setNativeHarnessRoute(null);
           setAcpHarnessRoute(null);
+          harnessStates.clear();
+          harnessStatesAt = 0;
           harnessRuntime = null;
           studio.codexProjectGate = null;
           studio.claudeProjectGate = null;

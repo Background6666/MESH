@@ -1,8 +1,14 @@
 # MESH Desktop Beta
 
-**Windows source preview · v1.8.26-beta.1**
+**Windows source preview · v1.8.27-beta.1**
 
 MESH is a local workspace for coordinating AI agents on Windows. Give a task to one agent or a team, see what each member did, and review the results. If a run stalls, you can pause it, replace a member, or pick it up again after a restart.
+
+### DeepSeek Harness in this update
+
+The Accounts panel now shows the Windows model catalog, isolated runtime status, read-only access and write-back access separately. A free recheck refreshes the installation status and existing evidence. It sends no prompt. MESH also verifies the exact ACP model selection before sending a request.
+
+The [default DeepSeek Harness service](https://www.deepseek.com/en/harness/terms-of-use/) can spend Open Platform credit, including for text-only replies. MESH treats DSH as metered, including connections saved as subscriptions by previous versions. When metered use is disabled, MESH rejects these requests before starting a run. This release does not enable paid probes or grant new runtime permissions.
 
 ## Quick start
 

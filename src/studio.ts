@@ -560,7 +560,7 @@ export class Studio {
       }
       if (account.providerId === 'codex') execution.codexHome = root;
     }
-    if (account?.providerId.endsWith('-api')) {
+    if (account && (account.providerId.endsWith('-api') || account.providerId === 'deepseek-harness')) {
       const latest = this.accounts.get(account.id);
       if (latest.status !== 'connected' || latest.quotaPoolId !== account.quotaPoolId || latest.billingType !== account.billingType) {
         throw new StudioError('MODEL_AUTH', '账号授权或计费状态已更新，请重试。');

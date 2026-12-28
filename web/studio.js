@@ -298,8 +298,7 @@ const PROVIDER_LOGIN_META = {
   'anthropic-api': { kind: 'api', keyUrl: 'https://console.anthropic.com/settings/keys' },
   'gemini-api': { kind: 'api', keyUrl: 'https://aistudio.google.com/apikey' },
   'deepseek-api': { kind: 'api', keyUrl: 'https://platform.deepseek.com/api_keys' },
-  // ACP harnesses: no key and no host login. "Connecting" reads the model catalog from the MESH-Probe runtime; when it
-  // is not installed, not signed in or not probed the server answers with that reason and nothing is saved.
+  // Connecting an ACP harness lists models. MESH-Probe checks task permissions separately.
   'deepseek-harness': { kind: 'oauth', harness: true, installUrl: 'https://github.com/deepseek-ai/deepseek-harness' },
   'minimax-code': { kind: 'oauth', harness: true, installUrl: 'https://github.com/MiniMax-AI/minimax-code' },
   ollama: { kind: 'ollama' },
@@ -1112,6 +1111,12 @@ function accountStatusBadge(acc) {
   return `<span class="status-pill success">${esc(t('accountStatus.connected'))}</span>`;
 }
 
+// Older catalogs and saved accounts may still label the metered deepseek-account route as a subscription.
+function billingTypeOf(account, provider) {
+  if ((account?.providerId ?? provider?.id) === 'deepseek-harness') return 'payg';
+  return account?.billingType ?? provider?.billingType;
+}
+
 function billingLabel(type) {
   if (type === 'payg') return t('billing.payg');
   if (type === 'local') return t('billing.local');
@@ -1130,6 +1135,9 @@ function formatQuotaPctLabel(pct) {
 // quotaState comes from /api/accounts?quota=1 ('ok' | 'exhausted' | 'unsupported' | 'failed' | 'payg' | 'local' | 'offline').
 // Older payloads lack it, so fall back to the provider heuristic. A missing reading is never shown as exhausted.
 function accountQuotaStateOf(acc) {
+  if (acc?.providerId === 'deepseek-harness' && !['offline', 'exhausted'].includes(acc.quotaState)) {
+    return acc.status === 'quota_exhausted' ? 'exhausted' : 'payg';
+  }
   if (acc?.quotaState) return acc.quotaState;
   if (acc?.status === 'quota_exhausted') return 'exhausted';
   if (acc?.billingType === 'payg') return 'payg';
@@ -1149,6 +1157,7 @@ function accountQuotaStateText(acc, compact = false) {
 }
 
 function formatAccountQuotaFoot(acc) {
+  if (acc.providerId === 'deepseek-harness') return accountQuotaStateText(acc);
   if (!acc.quota) return accountQuotaStateText(acc) + (accountQuotaStateOf(acc) === 'failed' && acc.quotaNote ? ' · ' + acc.quotaNote : '');
   const shortLabel = acc.quota.shortLabel || t('account.quotaShortFallback');
   const shortPart = hasValidQuotaPct(acc.quota.shortRemainPct)
@@ -2063,7 +2072,7 @@ function renderRoleAccountPickerHtml(cfg, prefixKey, titleHint = '', opts = {}) 
               const bSelAcc = adapter.getAccount(b.accountId) || null;
               const backupModels = adapter.getModels(bProv.id, bSelAcc?.id);
               const bSelMod = backupModels.find(m => m.id === b.modelId) || backupModels[0];
-              const isPaygBackup = (bSelAcc?.billingType ?? bProv.billingType) === 'payg';
+              const isPaygBackup = billingTypeOf(bSelAcc, bProv) === 'payg';
               return `
                 <div class="backup-box">
                   <div class="backup-head">
@@ -2455,7 +2464,7 @@ function renderQuotaChips(proj) {
   return [...byPool.values()].map(({ acc, prov, members }) => {
     const shared = members.length > 1;
     const tip = t('tele.quotaTip', { alias: acc.alias, email: acc.maskedEmail, members: members.join(getLocale() === 'en' ? ', ' : '、') });
-    if (!acc.quota) {
+    if (!acc.quota || acc.providerId === 'deepseek-harness') {
       const quotaText = accountQuotaStateText(acc, true);
       return `
         <div class="quota-chip" title="${esc(acc.quotaNote ? `${tip} · ${acc.quotaNote}` : tip)}">
@@ -5999,7 +6008,7 @@ function allowMockAccountUI() {
 function accountGroups(providers) {
   return ['subscription', 'payg', 'local'].map(id => ({
     id, title: t('accounts.group.' + id),
-    providers: providers.filter(provider => provider.billingType === id && (provider.id !== 'mock' || allowMockAccountUI())),
+    providers: providers.filter(provider => billingTypeOf(null, provider) === id && (provider.id !== 'mock' || allowMockAccountUI())),
   }));
 }
 
@@ -6248,13 +6257,20 @@ async function ensureAgentChecks(providers) {
   }
   if (changed && connectModalOpen()) openConnectModal();
 }
-// spendQuota: only from the confirmed harness live-check button; every other check never starts an ACP harness.
+// Subscription consent never authorizes a metered DSH probe. Free checks still use spendQuota=false.
 async function runAgentCheck(provider, force, spendQuota = false) {
+  if (provider === 'deepseek-harness' && spendQuota === true) return notify(t('accounts.dsh.probeBlocked'));
   agentChecksInFlight.add(provider);
   const previous = ui.agentChecks.get(provider);
   ui.agentChecks.set(provider, { provider, pending: true, name: previous?.name || adapter.getProvider(provider)?.name || provider });
   if (force && connectModalOpen()) openConnectModal();
-  try { ui.agentChecks.set(provider, await adapter.runAgentCheck(provider, force, spendQuota === true)); }
+  try {
+    const check = await adapter.runAgentCheck(provider, force, spendQuota === true);
+    ui.agentChecks.set(provider, check);
+    // Both the account card and the adapter list use this cache. Refresh the live part on a free re-check.
+    const item = ui.agentAdapters?.adapters?.find?.(candidate => candidate.id === provider);
+    if (item?.harness && check?.harness) item.harness = { ...item.harness, ...check.harness };
+  }
   catch (error) { ui.agentChecks.set(provider, { provider, error: localizedResponseMessage(error?.message, 'agentCheck.title') }); }
   finally { agentChecksInFlight.delete(provider); }
   if (connectModalOpen()) openConnectModal();
@@ -6262,10 +6278,30 @@ async function runAgentCheck(provider, force, spendQuota = false) {
 function configAgentAdapters() {
   return Array.isArray(ui.agentAdapters?.adapters) ? ui.agentAdapters.adapters.filter(item => item.source === 'config') : [];
 }
-// Agents registered by configuration have no account card. They are listed here with the same check box; the
-// ceiling shown is fixed by MESH (read-only for ACP/CLI agents, refused for MCP tools), never by the configuration.
-// Built-in ACP harness adapters (DeepSeek Harness, MiniMax Code). Shown so the operator sees what MESH would launch,
-// but never as connected or executable: until a harness is integrated it is labelled an adapter prototype.
+// The Windows catalog is independent of the isolated runtime, even for a connected account.
+function deepseekHarnessStatusHtml(item) {
+  const harness = item?.harness;
+  const { hostCatalogAvailable: catalog, runtimeState: state, runtimeLevel: level } = harness || {};
+  const catalogStatus = catalog === true ? 'accounts.dsh.installed' : catalog === false ? 'accounts.dsh.missing' : 'agentCheck.unverified';
+  const ready = state === 'ready' && item.invocable !== false && harness.integrated !== false
+    && (level === 'read_only' || level === 'execute');
+  const blocked = ['not_installed', 'manifest', 'not_signed_in', 'needs_probe', 'sandbox', 'unavailable'].includes(state);
+  const status = ready || blocked ? t('accounts.dsh.' + state) : t('agentCheck.unverified');
+  const permissions = ready || blocked || level === 'refused' ? t('accounts.dsh.permissions', {
+    read: t(ready && harness.canReadOnly === true ? 'agentCheck.allowed' : 'agentCheck.denied'),
+    write: t(ready && level === 'execute' && harness.canWriteBack === true ? 'agentCheck.allowed' : 'agentCheck.denied'),
+  }) : '';
+  return `<div data-harness-runtime-state="${esc(state || 'unknown')}" role="status" style="font-size:12px;line-height:1.6;overflow-wrap:anywhere">
+    <div data-dsh-billing="payg"><strong>${esc(t('accounts.dsh.billing'))}</strong> ${esc(t('accounts.dsh.paygDisabled'))}</div>
+    <div><strong>${esc(t('accounts.dsh.catalog'))}</strong> · ${esc(t(catalogStatus))}</div>
+    <div style="color:var(--text-secondary)">${esc(t('accounts.dsh.catalogHint'))}</div>
+    <div><strong>MESH-Probe · ${esc(status)}</strong>${permissions ? ' · ' + esc(permissions) : ''}</div>
+    ${harness?.runtimeReason ? `<div data-harness-runtime-reason="1">${esc(harness.runtimeReason)}</div>` : ''}
+    <div style="color:var(--text-secondary)">${esc(t('accounts.dsh.probeBlocked'))}</div>
+  </div>`;
+}
+
+// Built-in ACP harnesses without an integrated call path are labelled as prototypes.
 function harnessAgentsHtml() {
   const items = Array.isArray(ui.agentAdapters?.adapters) ? ui.agentAdapters.adapters.filter(item => item.kind === 'harness' && item.source === 'builtin') : [];
   if (!items.length) return '';
@@ -6274,21 +6310,24 @@ function harnessAgentsHtml() {
     <span style="font-size:12px;color:var(--text-muted)">${esc(t('agentCheck.harnessHint'))}</span>
     ${items.map(item => {
       const integrated = Boolean(item.harness?.integrated && item.invocable);
+      const dsh = integrated && item.id === 'deepseek-harness';
       // A call path is not evidence: only a live MESH-Probe build with matching probe evidence is "ready".
       const ready = integrated && item.harness?.runtimeState === 'ready';
       const args = Array.isArray(item.harness?.acpArgs) ? item.harness.acpArgs.join(' ') : '';
       return `<article class="account-card" data-harness-agent="${esc(item.id)}" data-harness-integrated="${integrated ? '1' : '0'}" data-harness-ready="${ready ? '1' : '0'}">
-      <strong>${esc(item.name)} · ${esc(t(ready ? 'agentCheck.harnessIntegrated' : integrated ? 'agentCheck.harnessNoEvidence' : 'agentCheck.harnessPrototype'))}</strong>
-      ${integrated && !ready ? `<small data-harness-runtime-reason="1">${esc(item.harness?.runtimeReason || t('agentCheck.harnessNoEvidenceReason'))}</small>` : ''}
+      <strong>${esc(item.name)}${dsh ? '' : ' · ' + esc(t(ready ? 'agentCheck.harnessIntegrated' : integrated ? 'agentCheck.harnessNoEvidence' : 'agentCheck.harnessPrototype'))}</strong>
+      ${dsh ? deepseekHarnessStatusHtml(item) : integrated && !ready ? `<small data-harness-runtime-reason="1">${esc(item.harness?.runtimeReason || t('agentCheck.harnessNoEvidenceReason'))}</small>` : ''}
       <small>${esc(t('agentCheck.harnessLaunch', { args: args || '—', source: item.harness?.officialSource || '—' }))}</small>
       ${integrated ? '' : `<div style="font-size:12px" data-agent-invocation="1">${esc(t('agentCheck.harnessNotIntegrated'))}</div>`}
-      ${integrated ? `<div style="font-size:12px" data-harness-probe-notice="1">${esc(t('agentCheck.harnessProbeNotice'))}</div>
+      ${integrated && !dsh ? `<div style="font-size:12px" data-harness-probe-notice="1">${esc(t('agentCheck.harnessProbeNotice'))}</div>
       <div><button type="button" class="btn xs" data-harness-probe="${esc(item.id)}">${esc(t('agentCheck.harnessProbeStart'))}</button></div>` : ''}
       ${agentCheckHtml(item.id)}
     </article>`;
     }).join('')}
   </section>`;
 }
+// Agents registered by configuration have no account card. They are listed here with the same check box; the
+// ceiling shown is fixed by MESH (read-only for ACP/CLI agents, refused for MCP tools), never by the configuration.
 function configAgentsHtml() {
   const items = configAgentAdapters();
   const errors = Array.isArray(ui.agentAdapters?.errors) ? ui.agentAdapters.errors : [];
@@ -6312,7 +6351,8 @@ function agentCheckHtml(provider) {
   const box = 'margin-top:6px;padding:6px 10px;border-radius:8px;font-size:12px;line-height:1.5;';
   const muted = 'background:var(--bg-subtle);border:1px solid var(--border);color:var(--text-secondary)';
   const red = 'background:var(--red-soft);border:1px solid var(--red-border);color:#9b2424';
-  const recheck = `<button type="button" class="btn xs" data-agent-check="${esc(provider)}">${esc(t('agentCheck.recheck'))}</button>`;
+  const dsh = provider === 'deepseek-harness';
+  const recheck = `<button type="button" class="btn xs" data-agent-check="${esc(provider)}">${esc(t(dsh ? 'accounts.dsh.recheck' : 'agentCheck.recheck'))}</button>`;
   if (check.pending) return `<div class="agent-check" style="${box}${muted}" role="status">${esc(t('agentCheck.checking', { name: check.name }))}</div>`;
   if (check.error) return `<div class="agent-check" style="${box}${red}" role="alert">${esc(t('agentCheck.error', { error: check.error }))} ${recheck}</div>`;
   const tone = check.level === 'execute' ? 'background:var(--green-soft);border:1px solid var(--green-border);color:var(--green)'
@@ -6348,7 +6388,7 @@ function agentCheckHtml(provider) {
       chat: t(check.uses.chat ? 'agentCheck.allowed' : 'agentCheck.denied'), boss: t(check.uses.boss ? 'agentCheck.allowed' : 'agentCheck.denied'),
       execute: t(check.uses.execute ? 'agentCheck.allowed' : 'agentCheck.denied') }))}</div>` : ''}
     ${(check.reasons || []).map(reason => `<div>${esc(reason)}</div>`).join('')}
-    ${check.probeNotice && check.kind === 'cli' ? `<div data-agent-probe-notice="1">${esc(check.probeNotice)}
+    ${!dsh && check.probeNotice && check.kind === 'cli' ? `<div data-agent-probe-notice="1">${esc(check.probeNotice)}
       <button type="button" class="btn xs" data-agent-probe="${esc(provider)}">${esc(t('agentCheck.probeStart'))}</button></div>` : ''}
     ${group('passed')}${group('failed')}${group('unverified')}
   </div>`;
@@ -6456,6 +6496,8 @@ function openConnectModal(defaultTab = '', picker = undefined) {
     </div>
 
     ${renderConnectFlowPanel()}
+    ${activeTab === 'deepseek-harness' && !filteredAccounts.some(acc => acc.status !== 'disconnected')
+      ? `<small>${esc(t('accounts.dsh.billing'))} ${esc(t('accounts.dsh.paygDisabled'))}</small>` : ''}
 
     <div style="display:grid;gap:10px">
       ${filteredAccounts.length ? filteredAccounts.map(acc => {
@@ -6464,6 +6506,7 @@ function openConnectModal(defaultTab = '', picker = undefined) {
         const isCurrentPicked = pk && acc.id === currentSelectedId;
         const isDuplicateInRole = pk && pk.slot === 'backup' && usedOtherIds.has(acc.id);
         const canPick = pk && acc.status !== 'disconnected' && !isDuplicateInRole;
+        const dsh = acc.providerId === 'deepseek-harness';
         const acpProbe = acc.providerId === 'antigravity' ? ui.acpProbes.get(acc.id) : null;
         return `
           <article class="account-card ${cls}" style="${isCurrentPicked ? 'border-color:var(--green);background:#f7fcf9' : ''}">
@@ -6473,8 +6516,10 @@ function openConnectModal(defaultTab = '', picker = undefined) {
                 <div class="account-card-meta">
                   <strong>
                     <span>${esc(acc.alias)}</span>
-                    ${accountStatusBadge(acc)}
-                    <span class="base-role-chip">${esc(acc.apiConfig?.preset ? apiPresetTitle(acc.apiConfig.preset, adapter.getState().compatiblePresets?.[acc.apiConfig.preset]) : prov?.name || acc.providerId)} · ${esc(billingLabel(acc.billingType))}</span>
+                    ${dsh && acc.status === 'connected'
+                      ? `<span class="status-pill neutral">${esc(t('accounts.dsh.modelCount', { count: acc.models?.length ?? 0 }))}</span>`
+                      : accountStatusBadge(acc)}
+                    <span class="base-role-chip">${esc(acc.apiConfig?.preset ? apiPresetTitle(acc.apiConfig.preset, adapter.getState().compatiblePresets?.[acc.apiConfig.preset]) : prov?.name || acc.providerId)} · ${esc(billingLabel(billingTypeOf(acc)))}</span>
                   </strong>
                   <small>${esc(joinMeta(acc.maskedEmail, acc.googleAvatarUrl ? t('modal.connect.googlePhoto', { suffix: modeSuffix() }) : t('modal.connect.initialAvatar')))}</small>
                 </div>
@@ -6503,6 +6548,7 @@ function openConnectModal(defaultTab = '', picker = undefined) {
               </div>
             </div>
             ${acc.userNote ? `<div class="acct-user-note">${esc(t('modal.connect.notePrefix', { note: acc.userNote }))}</div>` : ''}
+            ${dsh && acc.status !== 'disconnected' ? deepseekHarnessStatusHtml(ui.agentAdapters?.adapters?.find?.(item => item.id === acc.providerId)) : ''}
             ${acc.status === 'disconnected' ? '' : agentCheckHtml(acc.providerId)}
             ${acpProbe ? `<div style="margin-top:6px;padding:6px 10px;border-radius:8px;font-size:12px;line-height:1.45;${acpProbe.state === 'ok' ? 'background:var(--green-soft);border:1px solid var(--green-border);color:var(--green)' : acpProbe.state === 'error' ? 'background:var(--red-soft);border:1px solid var(--red-border);color:#9b2424' : 'background:var(--bg-subtle);border:1px solid var(--border);color:var(--text-secondary)'}" role="${acpProbe.state === 'error' ? 'alert' : 'status'}">${esc(acpProbe.state === 'probing' ? t('accounts.acpProbingDetail') : acpProbe.state === 'ok' ? t('accounts.acpOk', { agent: acpProbe.agentName || 'Antigravity', version: acpProbe.protocolVersion || '-', ms: acpProbe.durationMs ?? 0 }) : t('accounts.acpFailed', { error: acpProbe.error || '' }))}</div>` : ''}
             <div class="account-card-foot">
@@ -7427,7 +7473,7 @@ function openAddMemberModal(projectId, preRole = 'PARTICIPANT') {
 // Billing drives the wording: a Claude API key is pay-as-you-go and must never read like the Claude Code subscription.
 function staffingPoolBillingLabel(account) {
   const providerId = String(account?.providerId || '');
-  const billing = account?.billingType
+  const billing = billingTypeOf(account)
     || (providerId.endsWith('-api') ? 'payg' : ['ollama', 'mock'].includes(providerId) ? 'local' : 'subscription');
   if (billing === 'payg') return t('staffingPool.billingPayg');
   if (billing === 'local') return t('staffingPool.billingLocal');
@@ -7645,7 +7691,7 @@ try { updateState.watchedId = sessionStorage.getItem(iterationWatchKey); } catch
 
 function iterationAccounts() {
   return adapter.getConnectedAccounts().filter(account =>
-    account.status === 'connected' && account.billingType === 'subscription'
+    account.status === 'connected' && billingTypeOf(account) === 'subscription'
     && account.providerId && !account.providerId.endsWith('-api') && !['mock', 'ollama'].includes(account.providerId)
     && !['exhausted', 'offline', 'payg', 'local'].includes(accountQuotaStateOf(account)))
     .map(account => ({
@@ -8394,7 +8440,10 @@ async function handleClick(event) {
       btn.disabled = false;
     }
   }
-  // An ACP harness live check spends the harness's subscription quota: only after the user confirms it here.
+  // Reject stale harness or CLI buttons before showing any subscription confirmation.
+  if (btn.dataset.harnessProbe === 'deepseek-harness' || btn.dataset.agentProbe === 'deepseek-harness') {
+    return notify(t('accounts.dsh.probeBlocked'));
+  }
   if (btn.dataset.harnessProbe) {
     const id = btn.dataset.harnessProbe;
     const name = ui.agentAdapters?.adapters?.find?.(item => item.id === id)?.name || id;
@@ -10560,7 +10609,7 @@ document.addEventListener('change', event => {
     const firstM = models[0];
     if (effSel) effSel.innerHTML = (firstM?.efforts || ['default']).map(ef => `<option value="${esc(ef)}" ${ef === defaultEffortFor(firstM) ? 'selected' : ''}>${esc(EFFORT_LABELS[ef] || ef)}</option>`).join('');
     if (el.id === 'maBackProv' && $('#maBackCostWrap')) {
-      $('#maBackCostWrap').style.display = prov?.billingType === 'payg' ? 'inline-flex' : 'none';
+      $('#maBackCostWrap').style.display = billingTypeOf(null, prov) === 'payg' ? 'inline-flex' : 'none';
     }
     return;
   }
@@ -10746,7 +10795,7 @@ function openPermissionMismatchModal(projectId, mismatch) {
 
 function sessionUsesPayg(proj, target) {
   return proj.members.some(member => (!target || member.id === target)
-    && adapter.getAccount(member.accountId)?.billingType === 'payg');
+    && billingTypeOf(adapter.getAccount(member.accountId)) === 'payg');
 }
 
 function confirmSessionPayg() {
@@ -12154,7 +12203,7 @@ function projectHasPaygAccount(proj) {
   if (!proj) return false;
   return (proj.members || []).some(m => {
     const acc = m.accountId ? adapter.getAccount(m.accountId) : null;
-    return acc?.billingType === 'payg';
+    return billingTypeOf(acc) === 'payg';
   });
 }
 

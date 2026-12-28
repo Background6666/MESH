@@ -46,7 +46,7 @@ export type AcpHarnessAvailability = { state: 'ready' | 'sandbox' | 'not_install
   level: 'execute' | 'read_only' | 'refused'; reason: string };
 export type AcpHarnessRoute = {
   availability(provider: string, signal?: AbortSignal): Promise<AcpHarnessAvailability>;
-  catalog(provider: string, signal?: AbortSignal): Promise<{ models: Array<{ id: string; name: string }>; currentModelId: string | null; agentName: string | null }>;
+  catalog(provider: string, signal?: AbortSignal): Promise<{ catalogSource?: 'windows'; models: Array<{ id: string; name: string }>; currentModelId: string | null; agentName: string | null }>;
   run(provider: string, input: AcpHarnessRun): Promise<RoutedHarnessResult>;
   // Host-native harness route whose native tools may edit the authorized project copy directly (no MESH-Probe copy).
   nativeTools?(provider: string): boolean;

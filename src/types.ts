@@ -11,6 +11,11 @@ export const externalProviders = ['codex', 'claude-code', 'antigravity', 'openai
 export type ExternalProvider = typeof externalProviders[number];
 // ACP agent harnesses. Not model APIs: no API key, no MESH-side pay-per-use billing (usage is the vendor account's own
 // plan inside MESH-Probe). They run only through the verified MESH-Probe route; there is no host execution path.
+// Billing is independent of the transport. The default DeepSeek account model spends platform credit over ACP.
+export function defaultsToPayg(provider?: string): boolean {
+  return provider === 'deepseek-harness' || Boolean(provider?.endsWith('-api'));
+}
+
 export const harnessProviders = ['deepseek-harness', 'minimax-code'] as const;
 export type HarnessProvider = typeof harnessProviders[number];
 export function isHarnessProvider(value: unknown): value is HarnessProvider {

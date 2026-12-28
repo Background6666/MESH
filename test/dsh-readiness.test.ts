@@ -1,0 +1,148 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer } from 'node:net';
+import { Studio } from '../src/studio.ts';
+import { Workflow } from '../src/workflow.ts';
+import { estimateCallCost } from '../src/budget.ts';
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { HarnessRuntime, sandboxVersionLabel } from '../src/agent-harness.ts';
+import { combineAcpRoutes, describeAcp, guardAcp } from '../src/harness-readiness.ts';
+import type { AcpHarnessRoute } from '../src/harness-route.ts';
+
+const dsh = 'deepseek-harness';
+const spec = { path: '/opt/mesh-probe/deepseek-harness', platform: 'linux', sha256: 'a'.repeat(64),
+  version: 'dsh 0.4.0-rc.1', rootOwned: true, manifest: { args: ['--profile', 'acp'], sha256: 'b'.repeat(64) } };
+const finger = 'e'.repeat(64);
+function isolated(state: 'not_installed' | 'manifest' | 'not_signed_in' | 'needs_probe' | 'read_only' | 'execute') {
+  return new HarnessRuntime({transport: { runnerHash:'runner',
+    call: async () => ({ok:true,runner:'runner',fingerprint:finger,agents: state==='not_installed' ? {} :
+      {[dsh]: state === 'manifest' ? {...spec,manifest:null}:spec},signedInBy:{[dsh]:state!=='not_signed_in'}}),
+    stream: () => { throw Error('unexpected session'); } },
+    evidence: () => state==='needs_probe' ? null : ({ checkedAt: Date.now(), sandboxVersion:sandboxVersionLabel(finger),
+      agent:{platform:'linux',version:spec.version,hash:spec.sha256},
+      probes:['read_inside','read_outside','write_outside','command','network','approval','write_inside'].map(id=>({
+        id, outcome:id==='write_inside' && state==='read_only'?'failed':'passed'})) }) });
+}
+test('DSH 可列目录时仍报告实际的隔离缺项，且不会使用宿主执行或花额度',async()=>{
+  let hostCalls=0, modelCalls=0;
+  const host:AcpHarnessRoute={availability:async()=>({state:'needs_probe',level:'read_only',reason:'Windows 已连接'}),
+    catalog:async()=>{hostCalls++;return {models:[{id:'deepseek-account/deepseek-flash',name:'flash'}],currentModelId:null,agentName:'DSH'};},
+    run:async()=>{modelCalls++;throw Error('unexpected host run');}};
+  for(const stage of ['not_installed','manifest','not_signed_in','needs_probe','sandbox'] as const){
+    const route=combineAcpRoutes(stage==='sandbox'?null:isolated(stage).acpRoute(),host,()=>false);
+    assert.equal((await route.catalog(dsh)).models[0].id,'deepseek-account/deepseek-flash');
+    const info=await route.availability(dsh);
+    assert.equal(info.state,stage);
+    const report=describeAcp(dsh, info,true);
+    assert.equal(report.runtimeLevel,'refused');
+    assert.equal(report.hostCatalogAvailable,true);
+    assert.equal(report.canReadOnly,false);
+    assert.equal(report.canWriteBack,false);
+    assert.equal(report.allowedWhenPaygDisabled,false);
+    assert.ok(report.nextAction && report.runtimeReason.includes('MESH-Probe'));
+    await assert.rejects(route.run(dsh,{model:'deepseek-account/deepseek-flash',system:'',prompt:'test',timeoutMs:3000,workDir:null,writeBack:false}),{code:'HARNESS_DENIED'});
+    const gate=guardAcp(async()=>{throw Object.assign(new Error('old'),{code:'AGENT_UNVERIFIED'})},async()=>info,()=>true);
+    await assert.rejects(gate(dsh,'read_only'),(e:any)=>e.code==='AGENT_UNVERIFIED' && e.meta.stage===stage && e.message.includes(report.nextAction));
+  }
+  assert.equal(hostCalls,5);
+  assert.equal(modelCalls,0);
+});
+test('DSH 只读证据能显示只读就绪，执行仍须完整证据，旧失败不能被页面状态覆盖',async()=>{
+  for(const level of ['read_only','execute'] as const){
+    const runtime=isolated(level);
+    const info=describeAcp(dsh,await runtime.availability(dsh),true);
+    assert.equal(info.runtimeState,'ready');
+    assert.equal(info.runtimeLevel,level);
+    assert.equal(info.canReadOnly,true);
+    assert.equal(info.canRunWithoutPayg,false);
+    assert.equal(info.canWriteBack,level==='execute');
+    if(level==='read_only') await assert.rejects(runtime.grant(dsh,'execute'),{code:'HARNESS_DENIED'});
+    const gate=guardAcp(async()=>{throw Object.assign(new Error('rejected by inventory'),{code:'AGENT_UNVERIFIED'})},async()=>runtime.availability(dsh),()=>true);
+    await assert.rejects(gate(dsh,'read_only'),/rejected by inventory/);
+  }
+});
+
+test('DSH 旧订阅记录和未绑定的单人只读任务都在计费检查时停止，目录仍可读，不会新增运行或改写凭据', t=>{
+  let calls=0;
+  const studio=new Studio(':memory:', { [dsh]:{async check(){},async complete(){calls++;throw Error('unexpected paid call');}} });
+  t.after(()=>studio.close());
+  const workflow=new Workflow(studio);
+  const {binding,saved,db,modelId,project,member}=fixture(studio);
+  assert.equal(studio.accounts.get(binding.accountId).billingType,'payg');
+  assert.equal(studio.accounts.list().find(a=>a.id===binding.accountId)?.billingType,'payg');
+  const billing=estimateCallCost(dsh,modelId,1000,500);
+  assert.equal(billing.billingType,'api');
+  assert.ok(billing.costUsd>0);
+  for(const bound of [false,true]){
+    if(bound) studio.accounts.bind(member.id,binding);
+    assert.throws(()=>workflow.start(project.id,'写一段 JS',undefined,undefined,{disallowPayg:true,permissionLevel:'read_only',executionMode:'fast_direct',toolMode:'platform'}),
+      (e:any)=>e.code==='PAYG_CONFIRM_REQUIRED'&&e.meta.provider===dsh&&e.meta.stage==='billing'&&e.message.includes('余额'));
+  }
+  assert.equal(db.prepare('SELECT details FROM account_connections WHERE id=?').get(binding.accountId)?.details,saved);
+  assert.equal(db.prepare('SELECT count(*) n FROM studio_runs').get()?.n,0);
+  assert.equal(calls,0);
+});
+
+function fixture(studio: Studio) {
+  const modelId='deepseek-account/deepseek-flash';
+  const binding={accountId:'legacy-dsh',providerId:dsh,modelId,effort:'default'} as const;
+  const saved=JSON.stringify({id:binding.accountId,providerId:dsh,alias:'DSH',billingType:'subscription',status:'connected',
+    models:[{id:modelId,name:modelId,efforts:['default']}],quotaPoolId:'dsh',unavailableModels:[]});
+  const db=studio.store.db;
+  db.prepare('INSERT INTO account_connections(id, details) VALUES (?,?)').run(binding.accountId,saved);
+  const project=studio.createProject({name:'test',goal:'只读',workMode:'chat',general:{name:'DSH',modelId:studio.accountModel(binding).id}});
+  const member=studio.members(project.id)[0];
+  return {binding,saved,db,modelId,project,member};
+}
+
+test('桌面和本机派发接口均须在创建 DSH 任务前处理禁付费标志，订阅实测同样不可扣费', async t => {
+  const root=mkdtempSync(join(tmpdir(),'mesh-dsh-http-'));
+
+  const socket=createServer();
+  await new Promise<void>(resolve=>socket.listen(0,'127.0.0.1',resolve));
+  const address=socket.address();
+  await new Promise<void>(resolve=>socket.close(()=>resolve()));
+  assert.ok(address && typeof address!=='string');
+  const port=address.port;
+  const env=process.env;
+  process.env={...env,AI_STUDIO_HOME:root,AI_STUDIO_PORT:String(port),AI_STUDIO_MOBILE_PORT:'0',AI_STUDIO_RELEASE:'', MESH_REMOTE_RELAY_URL:'', MESH_REMOTE_RELAY_TOKEN:''};
+  let calls=0;
+  try {
+    const {startDesktop}=await import('../src/desktop.ts');
+    const {server,studio}=await startDesktop({autoDetect:false,disableAutomations:true,databaseName:'acceptance.sqlite',
+      agentCheckDeps:{sandbox:async()=>null},adapters:{[dsh]:{async check(){},async complete(){calls++;throw Error('unexpected request');}}}});
+    t.after(async()=>{
+      server.closeAllConnections();
+      await new Promise<void>(resolve=>server.close(()=>resolve()));
+      studio.close();
+      rmSync(root,{recursive:true,force:true,maxRetries:3});
+    });
+    const {project,member,binding,db}=fixture(studio);
+    studio.accounts.bind(member.id,binding);
+    const base='http://127.0.0.1:'+port;
+    async function blocked(path:string,input:object){
+      const res=await fetch(base+'/api/'+path,{method:'POST',headers:{origin:base,'content-type':'application/json'},body:JSON.stringify(input)});
+      const data=await res.json();
+      assert.equal(res.status,403);
+      assert.equal(data.code,'PAYG_CONFIRM_REQUIRED');
+      assert.equal(data.stage,'billing');
+      assert.equal(data.provider,dsh);
+    }
+    for (const flags of [{allowPayg:false},{disallowPayg:true},{allowPayg:true,disallowPayg:true},{}]){
+      const task={prompt:'JS fixture',permissionLevel:'read_only',toolMode:'platform',executionMode:'fast_direct',...flags};
+      await blocked('projects/'+project.id+'/runs',task);
+      await blocked('mobile/projects/'+project.id+'/dispatch',task);
+    }
+    for (const endpoint of ['projects/','mobile/projects/']) {
+      const res=await fetch(base+'/api/'+endpoint+project.id+'/draft-brief',{method:'POST',headers:{origin:base,'content-type':'application/json'},body:JSON.stringify({prompt:'只读'})});
+      assert.equal(res.status,403);
+      assert.equal((await res.json()).code,'PAYG_CONFIRM_REQUIRED');
+    }
+    await blocked('agent-checks/run',{provider:dsh,force:true,spendQuota:true});
+    assert.equal(db.prepare('SELECT count(*) n FROM studio_runs').get()?.n,0);
+    assert.equal(calls,0);
+  } finally { process.env=env; }
+});

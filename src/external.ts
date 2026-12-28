@@ -51,9 +51,9 @@ const harnessStateText: Record<string, string> = {
 // Status of an ACP harness from the live MESH-Probe preflight. Never from the host and never from the agent itself.
 export async function harnessAvailability(provider: HarnessProvider) {
   const route = acpHarnessRoute();
-  if (!route) return { state: 'unavailable', level: 'refused' as const, reason: harnessStateText.unavailable };
+  if (!route) return { state: 'unavailable' as const, level: 'refused' as const, reason: harnessStateText.unavailable };
   try { return await route.availability(provider); }
-  catch { return { state: 'sandbox', level: 'refused' as const, reason: harnessStateText.sandbox }; }
+  catch { return { state: 'sandbox' as const, level: 'refused' as const, reason: harnessStateText.sandbox }; }
 }
 
 // Model catalog the isolated harness publishes over ACP. Fails closed: no route, no build, no sign-in or an empty
@@ -73,7 +73,7 @@ async function connectHarness(provider: HarnessProvider): Promise<Connection> {
   }
   const models = catalog(found.models.map(model => ({ id: model.id, name: model.name })));
   if (!models.length) throw new StudioError('MODEL_NOT_FOUND', name + ' 没有通过 ACP 公布可用模型。');
-  return { method: name + ' · MESH-Probe 隔离运行时 ACP 模型目录', models };
+  return { method: name + (found.catalogSource === 'windows' ? ' · Windows ACP 模型目录（仅列出模型，不代表可执行）' : ' · MESH-Probe 隔离运行时 ACP 模型目录'), models };
 }
 
 const cloudEndpoints = {

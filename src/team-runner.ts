@@ -1,3 +1,4 @@
+import { defaultsToPayg } from './types.ts';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -373,7 +374,7 @@ export class TeamRunner {
       const model = binding ? this.studio.accountModel(binding) : this.studio.store.model(selected.modelId);
       if (!model) throw Object.assign(new Error('执行模板负责人的模型不可用。'), { code: 'MODEL_UNAVAILABLE' });
       identity = selected.name + ' · ' + model.provider + ':' + model.model;
-      if (account?.billingType === 'payg' || (!account && model.provider.endsWith('-api'))) {
+      if (account?.billingType === 'payg' || (!account && defaultsToPayg(model.provider))) {
         throw Object.assign(new Error('按量付费模型不能用于小组私聊或 AI Boss。'), { code: 'PAYG_CONFIRM_REQUIRED' });
       }
       if (account && binding && (await this.studio.accounts.quota(account, binding.modelId))?.available === false) {

@@ -1,3 +1,4 @@
+import { defaultsToPayg } from './types.ts';
 import type { Role } from './types.ts';
 import { estimateCallCost } from './budget.ts';
 import { isExternalProvider } from './types.ts';
@@ -153,7 +154,7 @@ export function rankAccountModels(input: RecommendationInput) {
     if (!account || typeof account.id !== 'string' || typeof account.providerId !== 'string'
       || (account.status && account.status !== 'connected' && account.status !== 'quota_exhausted')
       || (account.providerId === 'mock' && !input.demo)) return [];
-    const billing = account.billingType ?? (account.providerId.endsWith('-api') ? 'payg'
+    const billing = account.billingType ?? (defaultsToPayg(account.providerId) ? 'payg'
       : ['ollama', 'mock'].includes(account.providerId) ? 'local' : 'subscription');
     const accountPool = accountPools.get(account.id);
     const occupiedSeats = existing.filter(seat => {
@@ -219,13 +220,13 @@ export type StaffingPoolIssue = { candidate: StaffingPoolCandidate; label: strin
 export const staffingCandidateKey = (item: StaffingPoolCandidate) => [item.providerId, item.accountId, item.modelId, item.effort].join('\u0000');
 
 function staffingBilling(account: RecommendationAccount): Billing {
-  return account.billingType ?? (account.providerId.endsWith('-api') ? 'payg'
+  return account.billingType ?? (defaultsToPayg(account.providerId) ? 'payg'
     : ['ollama', 'mock'].includes(account.providerId) ? 'local' : 'subscription');
 }
 
 // Billing is part of the label so a Claude API (pay-as-you-go) seat can never read like the Claude Code subscription.
 export function staffingCandidateLabel(candidate: StaffingPoolCandidate, account?: RecommendationAccount | null, model?: RecommendationModel | null) {
-  const billing = account ? staffingBilling(account) : candidate.providerId.endsWith('-api') ? 'payg' : null;
+  const billing = account ? staffingBilling(account) : defaultsToPayg(candidate.providerId) ? 'payg' : null;
   const billingLabel = billing === 'payg' ? '按量付费' : billing === 'local' ? '本地' : billing === 'subscription' ? '订阅' : '未知计费';
   const who = account?.alias || candidate.accountId.slice(0, 8);
   return `${candidate.providerId}（${billingLabel}）· ${who} · ${model?.name || candidate.modelId} · ${candidate.effort}`;

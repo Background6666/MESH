@@ -1,3 +1,4 @@
+import { defaultsToPayg } from './types.ts';
 import { StudioError } from './types.ts';
 import type { BudgetTier, Member, Model, Project, Provider, SessionCumulativeUsage } from './types.ts';
 
@@ -110,9 +111,8 @@ export function estimateCallCost(
   if (provider === 'codex' || provider === 'antigravity' || provider === 'claude-code' || provider === 'grok-build') {
     return { billingType: 'subscription', costUsd: 0 };
   }
-  // ACP harnesses (DeepSeek Harness, MiniMax Code) are agent programs signed in inside MESH-Probe, not model APIs:
-  // MESH sends no metered API request for them and books no per-call cost (the vendor account's own plan applies).
-  if (provider === 'deepseek-harness' || provider === 'minimax-code') {
+  // DSH's default account spends platform credit. Reuse the existing DeepSeek estimate, never treat it as flat-rate.
+  if (provider === 'minimax-code') {
     return { billingType: 'subscription', costUsd: 0 };
   }
   const m = model.toLowerCase();
@@ -120,7 +120,7 @@ export function estimateCallCost(
   let inRate = 2.0;
   let outRate = 8.0;
   let cacheRate = 0.5;
-  if (provider === 'deepseek-api') {
+  if (provider === 'deepseek-api' || provider === 'deepseek-harness') {
     inRate = 0.27; outRate = 1.1; cacheRate = 0.07;
   } else if (provider === 'gemini-api') {
     if (m.includes('flash') || m.includes('lite')) { inRate = 0.15; outRate = 0.6; cacheRate = 0.04; }
@@ -254,7 +254,7 @@ export class RunTokenBudget {
     // A CLI/harness output request is advisory. A handoff can also send the
     // request a second time under another client's system context. Keep one
     // extra request's headroom, never charge it as measured/estimated usage.
-    const advisory = model.provider !== 'mock' && model.provider !== 'ollama' && !model.provider.endsWith('-api');
+    const advisory = model.provider !== 'mock' && model.provider !== 'ollama' && !defaultsToPayg(model.provider);
     const headroom = advisory || mayHandoff ? input + model.maxOutput : 0;
     const reservation = this.reserve(input + headroom, model.maxOutput, headroom === 0);
     const maxAllowedOutput = Math.min(model.maxOutput, reservation.amount - input - headroom);

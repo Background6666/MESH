@@ -84,8 +84,8 @@ export const HARNESS_SPECS: Record<HarnessId, HarnessSpec> = {
       '官方 ACP 启动方式 `dsh --profile acp`（由 Codex 于 MESH 讨论第 23、25 条联网核对官方仓库 README 与 CLI reference；本会话未联网复核）',
       '模型选择按官方 @deepseek-ai/dsh-acp README：session/new 返回完整 configOptions，模型为 id=model 的 select（来自实时 LLM 目录），经 session/set_config_option 设置（由 Codex 于 MESH 讨论第 41 条核对；本会话未联网复核）',
       'MESH 调用链：账号连接（隔离运行时 ACP 模型目录）→ 成员模型 → external provider → MESH-Probe 会话（模拟传输测试）'],
-    unverified: ['真实 dsh 二进制的 --version 输出格式与 ACP 握手（本轮未在 MESH-Probe 内安装或启动）',
-      '真实 dsh 返回的 configOptions 是否与 README 描述一致（model 选项缺失、重复、非 select 或含非法值时 MESH 拒绝，不猜模型名，也不回退到 session/set_model）',
+    unverified: ['生产隔离运行器中的 dsh 版本、清单和账号授权',
+      '账号登录后 configOptions 中的目标模型选择（model 选项缺失、重复、非 select 或含非法值时 MESH 拒绝，不猜模型名，也不回退到 session/set_model）',
       'DSH 的凭据位置与所需出站域名（未加入 MESH-Probe 代理白名单）',
       'ACP 边界探测驱动已实现（acpProbeDriver + 运行器 acp_probe，模拟传输测试），但从未对真实 dsh 运行：没有实测证据前，任务调用（含只读调用）一律拒绝'],
   },
@@ -425,6 +425,7 @@ export function validateChanges(workDir: string, snapshot: Snapshot, report: { c
 // ACP client for a harness. Files are served and staged by MESH; terminals and approvals are refused.
 
 export type AcpModelSelection = 'set_model' | 'config_option';
+// value and previous record the exact ACP values. HarnessReceipt.model holds the MESH model ID.
 export type AcpModelSelectionReceipt = { method: 'session/set_model' | 'session/set_config_option'; configId?: string;
   value: string; previous: string | null; confirmed: boolean };
 export type AcpSessionOptions = {
@@ -449,6 +450,19 @@ export const ACP_MODEL_CONFIG_ID = 'model';
 
 export type AcpModelCatalog = { models: Array<{ id: string; name: string }>; current: string | null; configId: string | null };
 
+// DSH also publishes a JSON string encoding [provider, model]. Reserve the slash for the
+// separator so that the MESH ID identifies one pair. Never reconstruct the wire value from it.
+function dshOptionId(value: string): string | null {
+  if (validModelId(value)) return value;
+  if (value.length > 1024) return null; // Bound the raw JSON retained in receipts, including escapes.
+  let pair: unknown;
+  try { pair = JSON.parse(value); } catch { return null; }
+  if (!Array.isArray(pair) || pair.length !== 2 ||
+      !pair.every(part => typeof part === 'string' && validModelId(part) && !part.includes('/'))) return null;
+  const id = pair.join('/');
+  return validModelId(id) ? id : null;
+}
+
 // The model catalog a harness reports in a session/new (or session/set_config_option) result, read the way that
 // harness documents it.
 //
@@ -461,6 +475,11 @@ export type AcpModelCatalog = { models: Array<{ id: string; name: string }>; cur
 // without a valid id, a repeated value or a currentValue outside the options is a protocol error, because a malformed
 // state cannot be trusted to select what MESH asked for. models.availableModels is never consulted for this harness.
 export function acpModelCatalog(selection: AcpModelSelection, result: Rpc): AcpModelCatalog {
+  return acpModelState(selection, result).catalog;
+}
+
+// Keep the wire mapping local to this ACP response, out of the public catalog.
+function acpModelState(selection: AcpModelSelection, result: Rpc) {
   if (selection === 'set_model') {
     const catalog = obj(result.models);
     const seen = new Set<string>();
@@ -472,7 +491,7 @@ export function acpModelCatalog(selection: AcpModelSelection, result: Rpc): AcpM
       return [{ id, name }];
     }).slice(0, 150);
     const current = typeof catalog.currentModelId === 'string' && seen.has(catalog.currentModelId) ? catalog.currentModelId : null;
-    return { models, current, configId: null };
+    return { catalog: { models, current, configId: null }, config: null };
   }
   const bad = (why: string) => new StudioError('ACP_PROTOCOL', 'Harness 的 ACP 配置项无效：' + why + '，MESH 不会猜测模型。');
   if (!Array.isArray(result.configOptions)) throw bad('没有返回 configOptions');
@@ -482,24 +501,29 @@ export function acpModelCatalog(selection: AcpModelSelection, result: Rpc): AcpM
   const option = entries[0];
   if (option.type !== 'select') throw bad('model 选项不是 select');
   if (!Array.isArray(option.options)) throw bad('model 选项没有可选值');
-  const flat: Rpc[] = [];
-  for (const raw of option.options.map(obj)) {
-    // ACP allows grouped select options: { group, name, options: [...] }.
-    if (Array.isArray(raw.options) && typeof raw.value !== 'string') flat.push(...raw.options.map(obj));
-    else flat.push(raw);
+  const models: AcpModelCatalog['models'] = [];
+  const wireById = new Map<string, string>();
+  const currentValue = option.currentValue;
+  let current: string | null = null;
+  for (const raw of option.options) {
+    const item = obj(raw);
+    // ACP allows one level of groups. An entry cannot be both a group and a choice.
+    const choices = Array.isArray(item.options) && !Object.hasOwn(item, 'value') ? item.options : [item];
+    for (const choice of choices) {
+      if (models.length >= 150) throw bad('model 可选值过多');
+      const entry = obj(choice);
+      if (Object.hasOwn(entry, 'options') || typeof entry.value !== 'string') throw bad('model 可选值格式不明确');
+      const id = dshOptionId(entry.value);
+      if (!id) throw bad('model 可选值含非法 ID');
+      if (wireById.has(id)) throw bad('model 可选值重复（' + id.slice(0, 80) + '）');
+      wireById.set(id, entry.value);
+      if (entry.value === currentValue) current = id;
+      const name = typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim().slice(0, 120) : id;
+      models.push({ id, name });
+    }
   }
-  if (flat.length > 150) throw bad('model 可选值过多');
-  const seen = new Set<string>();
-  const models = flat.map(entry => {
-    const id = typeof entry.value === 'string' ? entry.value : '';
-    if (!validModelId(id)) throw bad('model 可选值含非法 ID');
-    if (seen.has(id)) throw bad('model 可选值重复（' + id.slice(0, 80) + '）');
-    seen.add(id);
-    const name = typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim().slice(0, 120) : id;
-    return { id, name };
-  });
-  if (typeof option.currentValue !== 'string' || !seen.has(option.currentValue)) throw bad('model 的 currentValue 不在可选值中');
-  return { models, current: option.currentValue, configId: ACP_MODEL_CONFIG_ID };
+  if (typeof currentValue !== 'string' || !current) throw bad('model 的 currentValue 不在可选值中');
+  return { catalog: { models, current, configId: ACP_MODEL_CONFIG_ID }, config: { wireById, currentValue } };
 }
 
 export function acpModelSelectionOf(spec: HarnessSpec): AcpModelSelection {
@@ -512,23 +536,26 @@ export function acpModelSelectionOf(spec: HarnessSpec): AcpModelSelection {
 // config_option the set_config_option result must return the full state with model.currentValue equal to the request.
 async function selectAcpModel(selection: AcpModelSelection, request: (method: string, params: Rpc) => Promise<Rpc>, sessionId: string,
   session: Rpc, wanted: string | null): Promise<{ catalog: AcpModelCatalog; modelId: string | null; receipt: AcpModelSelectionReceipt | null }> {
-  const catalog = acpModelCatalog(selection, session);
+  const { catalog, config } = acpModelState(selection, session);
   if (!wanted || wanted === 'default') return { catalog, modelId: catalog.current, receipt: null };
-  if (!catalog.models.some(model => model.id === wanted)) {
+  const value = config ? config.wireById.get(wanted) : catalog.models.find(model => model.id === wanted)?.id;
+  if (!value) {
     throw new StudioError('MODEL_NOT_FOUND', 'Harness 公布的模型目录里没有 ' + wanted.slice(0, 80) + '，请刷新模型目录后重新选择。');
   }
   if (catalog.current === wanted) return { catalog, modelId: wanted, receipt: null };
-  if (selection === 'set_model') {
+  if (!config) {
     await request('session/set_model', { sessionId, modelId: wanted });
     return { catalog, modelId: wanted, receipt: { method: 'session/set_model', value: wanted, previous: catalog.current, confirmed: true } };
   }
-  const updated = await request('session/set_config_option', { sessionId, configId: catalog.configId!, value: wanted });
-  let after: AcpModelCatalog;
-  try { after = acpModelCatalog('config_option', updated); }
+  const updated = await request('session/set_config_option', { sessionId, configId: ACP_MODEL_CONFIG_ID, value });
+  let after: ReturnType<typeof acpModelState>;
+  try { after = acpModelState('config_option', updated); }
   catch { throw new StudioError('ACP_PROTOCOL', 'Harness 设置模型后没有返回有效的配置状态，未发送任务。'); }
-  if (after.current !== wanted) throw new StudioError('ACP_PROTOCOL', 'Harness 设置模型后当前模型仍不是 ' + wanted.slice(0, 80) + '，未发送任务。');
-  return { catalog: after, modelId: wanted,
-    receipt: { method: 'session/set_config_option', configId: catalog.configId!, value: wanted, previous: catalog.current, confirmed: true } };
+  if (after.catalog.current !== wanted || after.config?.currentValue !== value) {
+    throw new StudioError('ACP_PROTOCOL', 'Harness 未原样确认模型 ' + wanted.slice(0, 80) + ' 的选项值，未发送任务。');
+  }
+  return { catalog: after.catalog, modelId: wanted,
+    receipt: { method: 'session/set_config_option', configId: ACP_MODEL_CONFIG_ID, value, previous: config.currentValue, confirmed: true } };
 }
 
 export async function runAcpSession(options: AcpSessionOptions): Promise<AcpSessionResult> {
@@ -932,7 +959,7 @@ export class HarnessRuntime {
   // What the account panel shows for an ACP harness. Read from the live preflight and evidence, never from the agent.
   async availability(provider: string, signal?: AbortSignal): Promise<HarnessAvailability> {
     try {
-      const grant = await this.grant(provider, 'execute', signal);
+      const grant = await this.grant(provider, provider === 'deepseek-harness' || provider === 'minimax-code' ? 'read_only' : 'execute', signal);
       return { state: 'ready', level: grant.level, reason: grant.reasons.join('') };
     } catch (error) {
       if (error instanceof StudioError && error.code === 'RUN_STOPPED') throw error;

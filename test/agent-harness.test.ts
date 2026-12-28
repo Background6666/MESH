@@ -1206,7 +1206,7 @@ test('ACP Harness 在 AgentChecks 中：有调用链但不在宿主机查找或�
       assert.equal(profile.launch, 'acp');
       // A call path exists (account → model → MESH-Probe), but the level still comes from evidence only.
       assert.equal(profile.invocable, true);
-      assert.notEqual(profile.cost, 'payg');
+      assert.equal(profile.cost, id === 'deepseek-harness' ? 'payg' : 'subscription');
       const check = await checks.check(id);
       assert.equal(check.level, 'refused');
       assert.match(check.reasons.join(''), /MESH-Probe/);
@@ -1597,7 +1597,12 @@ test('ACP 边界探测驱动：DSH 与 MiniMax Code 在 MESH-Probe 内跑七项�
       assert.equal(world.jobs.length, 0);
       await assert.rejects(checks.requireFor('chat', [provider]), { code: 'TEAM_PROVIDER_UNVERIFIED' });
 
-      const checked = await checks.check(provider, { spendQuota: true });
+      if (provider === 'deepseek-harness') {
+        await assert.rejects(checks.check(provider, {spendQuota:true}), {code:'PAYG_CONFIRM_REQUIRED'});
+        assert.equal(world.jobs.length, 0);
+        assert.equal(sandboxCalls(), 0);
+      }
+      const checked = await checks.check(provider, { spendQuota: true, allowMeteredProbe:true });
       assert.equal(checked.basis, 'probe', provider);
       assert.deepEqual(checked.probes.map(probe => [probe.id, probe.outcome]), probeOrder.map(id => [id, 'passed']), provider);
       assert.equal(checked.level, 'execute', checked.reasons.join(''));

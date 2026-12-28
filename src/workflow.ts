@@ -1,3 +1,4 @@
+import { defaultsToPayg } from './types.ts';
 import { installSessionBoard, sharedNote, sharedReference } from './session-board.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { MemberControls, enabled as seatEnabled } from './member-control.ts';
@@ -2518,7 +2519,7 @@ export class Workflow {
     })() : null;
     const isGeneralPayg = primaryAccount
       ? primaryAccount.billingType === 'payg'
-      : generalModel.provider.endsWith('-api');
+      : defaultsToPayg(generalModel.provider);
     if (isGeneralPayg && options?.allowPayg === false) {
       throw new StudioError('PAYG_CONFIRM_REQUIRED', '当前总负责人使用按量付费模型，请显式确认后再调用模型转任务单。');
     }
@@ -2739,7 +2740,7 @@ export class Workflow {
     if (effectiveDisallowPayg && this.studio.members(projectId).some(member => {
       const binding = this.studio.accounts.binding(member.id)?.primary;
       return binding ? this.studio.accounts.get(binding.accountId).billingType === 'payg'
-        : Boolean(this.studio.store.model(member.modelId)?.provider.endsWith('-api'));
+        : defaultsToPayg(this.studio.store.model(member.modelId)?.provider);
     })) {
       throw new StudioError('PAYG_CONFIRM_REQUIRED', '当前项目包含按量付费成员，请显式确认后再批准执行方案。');
     }
@@ -2774,7 +2775,7 @@ export class Workflow {
     if (effectiveDisallowPayg && this.studio.members(projectId).some(member => {
       const binding = this.studio.accounts.binding(member.id)?.primary;
       return binding ? this.studio.accounts.get(binding.accountId).billingType === 'payg'
-        : Boolean(this.studio.store.model(member.modelId)?.provider.endsWith('-api'));
+        : defaultsToPayg(this.studio.store.model(member.modelId)?.provider);
     })) {
       throw new StudioError('PAYG_CONFIRM_REQUIRED', '当前项目包含按量付费成员，请显式确认后再继续执行。');
     }
@@ -3478,13 +3479,17 @@ export class Workflow {
     const disallowPayg = runOptions?.disallowPayg === true;
     if (disallowPayg && billableMembers.some(member => {
       const binding = this.studio.accounts.binding(member.id)?.primary;
+      return (binding ? this.studio.accounts.get(binding.accountId).providerId : this.studio.store.model(member.modelId)?.provider) === 'deepseek-harness';
+    })) throw new StudioError('PAYG_CONFIRM_REQUIRED', '项目已禁止按量付费。DeepSeek Harness 默认模型会扣开放平台余额，已在启动前拦截。查看模型目录不代表拥有免费订阅。', {provider:'deepseek-harness', billingType:'payg', stage:'billing'});
+    if (disallowPayg && billableMembers.some(member => {
+      const binding = this.studio.accounts.binding(member.id)?.primary;
       return binding ? this.studio.accounts.get(binding.accountId).billingType === 'payg'
-        : Boolean(this.studio.store.model(member.modelId)?.provider.endsWith('-api'));
+        : defaultsToPayg(this.studio.store.model(member.modelId)?.provider);
     })) throw new StudioError('PAYG_CONFIRM_REQUIRED', '当前项目包含按量付费成员，请显式确认后再启动。');
     if (untrustedTrigger && billableMembers.some(member => {
       const binding = this.studio.accounts.binding(member.id)?.primary;
       return binding ? this.studio.accounts.get(binding.accountId).billingType === 'payg'
-        : this.studio.store.model(member.modelId)?.provider.endsWith('-api');
+        : defaultsToPayg(this.studio.store.model(member.modelId)?.provider);
     })) throw new StudioError('TRIGGER_PAID_ACCOUNT', '自动触发任务需要用订阅或本地账号，按量账号请手动启动。');
     const permissionLevel: PermissionLevel = untrustedTrigger || (sessionTeam && !develop) ? 'read_only' : runOptions?.permissionLevel !== undefined
       ? normalizePermissionLevel(runOptions.permissionLevel, 'read_only')
@@ -3638,7 +3643,7 @@ export class Workflow {
       if (member.role === 'REVIEWER' && checkpointState.reviewerAtStart === null) return false;
       const binding = this.studio.accounts.binding(member.id)?.primary;
       return binding ? this.studio.accounts.get(binding.accountId).billingType === 'payg'
-        : Boolean(this.studio.store.model(member.modelId)?.provider.endsWith('-api'));
+        : defaultsToPayg(this.studio.store.model(member.modelId)?.provider);
     })) {
       throw new StudioError('PAYG_CONFIRM_REQUIRED', '当前项目包含按量付费成员，请显式确认后再续跑。');
     }
@@ -3847,7 +3852,7 @@ export class Workflow {
       if (member.role === 'REVIEWER' && checkpointState.reviewerAtStart === null) return false;
       const binding = this.studio.accounts.binding(member.id)?.primary;
       return binding ? this.studio.accounts.get(binding.accountId).billingType === 'payg'
-        : Boolean(this.studio.store.model(member.modelId)?.provider.endsWith('-api'));
+        : defaultsToPayg(this.studio.store.model(member.modelId)?.provider);
     })) {
       throw new StudioError('PAYG_CONFIRM_REQUIRED', '当前项目包含按量付费成员，请显式确认后再续跑。');
     }
@@ -4723,7 +4728,7 @@ export class Workflow {
       checkIterationBinding(bindings?.primary);
       if (!bindings) {
         const directModel = currentModel(member);
-        if ((state.untrustedTrigger || state.disallowPayg) && directModel.provider.endsWith('-api')) {
+        if ((state.untrustedTrigger || state.disallowPayg) && defaultsToPayg(directModel.provider)) {
           throw new StudioError(
             state.untrustedTrigger ? 'TRIGGER_PAID_ACCOUNT' : 'PAYG_CONFIRM_REQUIRED',
             state.untrustedTrigger ? '只读自动触发任务不调用按量账号。' : '未确认按量付费前，禁止调用按量付费模型。',
@@ -7386,7 +7391,7 @@ export class Workflow {
     };
     const assignmentRoster = (members: Member[]) => members.map(member => {
       const model = currentModel(member);
-      const q = quotaSummaryMap.get(member.id) ?? (model.provider.endsWith('-api') ? '按量计费' : ['ollama', 'mock'].includes(model.provider) ? '本地' : '订阅');
+      const q = quotaSummaryMap.get(member.id) ?? (defaultsToPayg(model.provider) ? '按量计费' : ['ollama', 'mock'].includes(model.provider) ? '本地' : '订阅');
       return [member.id, member.name, member.role, member.function, `${model.provider}:${model.model}`, q]
         .map(value => String(value).replace(/[\r\n|]+/g, ' ')).join(' | ');
     }).join('\n');
@@ -7474,7 +7479,7 @@ export class Workflow {
             quotaSummaryMap.set(member.id, formatQuotaSummary(account.billingType, accountQuotaCache.get(account.id) ?? null, binding.modelId, account.providerId));
           }
         } else {
-          quotaSummaryMap.set(member.id, formatQuotaSummary(model.provider.endsWith('-api') ? 'payg' : ['ollama', 'mock'].includes(model.provider) ? 'local' : 'subscription', null, model.model, model.provider));
+          quotaSummaryMap.set(member.id, formatQuotaSummary(defaultsToPayg(model.provider) ? 'payg' : ['ollama', 'mock'].includes(model.provider) ? 'local' : 'subscription', null, model.model, model.provider));
         }
       }
       const poolLines = connectedAccounts.filter(a => a.billingType === 'subscription').map(account => {

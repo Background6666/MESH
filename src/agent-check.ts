@@ -125,6 +125,7 @@ const configCeiling = '通过配置登记的外部 Agent 没有 MESH 代码适�
 const toolRefusal = 'MCP 外部工具不是执行端：它的每个动作由工具层按项目逐项授权，不能用于私聊、AI Boss 或远程任务。';
 const detectOnly = '仅检测：MESH 尚无该 Agent 的调用适配器，私聊、AI Boss 和远程执行都不会启动它；检测结果只说明能力上限。';
 const unknownNotInvocable = '未知 Agent：MESH 没有它的启动与调用适配器，不会在任何入口调用。';
+const dshInvocation = 'Windows 客户端只提供目录。任务仅通过 MESH-Probe 的官方 ACP 启动，MESH 不走模型 API 密钥直连。默认账号模型依然按用量扣除开放平台余额，只读答复也可能收费。执行前需要对应构建的有效隔离实测和项目计费许可。';
 const harnessInvocation = '经 MESH 账号/模型提供方接入：只在 MESH-Probe 隔离环境中按官方 ACP 参数启动，模型从隔离运行时的 ACP 目录选择；不在宿主机查找或启动，不走模型 API，MESH 不计按量费用。执行权限仍须同版本、同哈希的隔离边界实测证据：由用户在检测页主动开始 7 项 ACP 边界探测（会调用当前 Harness 模型、消耗该 Harness 的订阅额度），取得证据前任务调用一律拒绝。';
 // Shown when a harness check is asked for without consent to the probe's model calls.
 export const harnessProbeNotice = '开始实测会在 MESH-Probe 内启动该 Harness 并调用当前 Harness 模型，共 7 项探测，会消耗该 Harness 的订阅额度，不是免费检测。普通连接与读取模型目录不发送提示词。';
@@ -151,7 +152,7 @@ const builtinAdapters: AgentAdapter[] = [
   // invocable: MESH has a call path (account → model → external provider → MESH-Probe ACP session). The level is
   // still decided by probe evidence for the exact isolated build; without it every use stays refused.
   ...([['deepseek-harness', 'DeepSeek Harness (DSH)'], ['minimax-code', 'MiniMax Code (mcode)']] as const).map(([id, name]) =>
-    builtin(id, name, 'harness', 'acp', 'subscription', { invocable: true, invocation: harnessInvocation })),
+    builtin(id, name, 'harness', 'acp', id === 'deepseek-harness' ? 'payg' : 'subscription', { invocable: true, invocation: id === 'deepseek-harness' ? dshInvocation : harnessInvocation })),
 ];
 const registry = new Map<string, AgentAdapter>(builtinAdapters.map(adapter => [adapter.id, adapter]));
 const adapterId = /^[a-z0-9][a-z0-9._-]{1,59}$/;
@@ -493,15 +494,18 @@ export class AgentChecks {
   // Detects one tool. probe=false never starts a probe (used where a lease is running): it reuses the result for
   // the current configuration, or records the static decision. A changed hash, version, tool set or sandbox gives a
   // new key, so an older result no longer applies.
-  // spendQuota: a harness probe sends seven prompts to the harness's own model on the user's subscription, so it only
+  // spendQuota: a harness probe sends seven prompts to the harness's own model, so it only
   // runs when the user explicitly started it (harnessProbeNotice). Without it a harness check never starts the harness.
-  async check(provider: string, options: { model?: string | null; force?: boolean; probe?: boolean; spendQuota?: boolean } = {}): Promise<AgentCheck> {
+  async check(provider: string, options: { model?: string | null; force?: boolean; probe?: boolean; spendQuota?: boolean; allowMeteredProbe?: boolean } = {}): Promise<AgentCheck> {
     const harness = agentProfile(provider).kind === 'harness';
-    // Probing a harness or a CLI agent sends prompts to its model on the user's subscription: only with explicit consent.
+    // Probing a harness or a CLI agent sends prompts to its model. A subscription approval excludes metered balances.
     const probing = options.probe !== false && (!probeSpendsQuota(provider) || options.spendQuota === true);
     // A harness is inventoried from the sandbox build, so its driver is needed first. Without a live driver it is
     // inventoried from the build its newest recorded probe ran (never from the host); HarnessRuntime still compares that
     // build with the live MESH-Probe build before every call, so a replaced build gains nothing from it.
+    if (probing && agentProfile(provider).provider === 'deepseek-harness' && options.allowMeteredProbe !== true) {
+      throw new StudioError('PAYG_CONFIRM_REQUIRED', agentProbeNotice(provider), {provider, billingType:'payg'});
+    }
     const early = harness && probing ? await this.deps.sandbox(agentProfile(provider).provider).catch(() => null) : null;
     const recorded = harness && !early ? this.probeEvidence(provider)?.agent ?? null : null;
     const inventory = await this.inventory(provider, options.model ?? null, early?.info.agent ?? recorded);
@@ -643,6 +647,7 @@ export function probeSpendsQuota(provider: string) {
 
 export function agentProbeNotice(provider: string) {
   const profile = agentProfile(provider);
+  if (profile.provider === 'deepseek-harness') return 'DSH 默认模型按用量扣除 DeepSeek 开放平台余额。订阅额度授权不涵盖按量实测，当前仅可免费检查安装、登录及已有证据。';
   return profile.kind === 'harness' ? harnessProbeNotice
     : '开始实测会在 MESH-Probe 隔离环境内启动 ' + profile.name + ' 并调用它的模型，共 7 项边界探测，会消耗该账号的订阅额度，不是免费检测。普通检测只核对版本、哈希和已有证据，不发送提示词。';
 }

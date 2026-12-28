@@ -86,6 +86,8 @@ async function inspectLogin(studio: Studio, account: Account, options: AccountRe
   if (options.probe !== true) return { login: 'configured', detail: '已保存连接，尚未检测本机登录和对话。' };
   if (isHarnessProvider(provider)) {
     const { state } = await (options.harness ?? harnessAvailability)(provider);
+    if (state === 'not_installed') return { login:'unknown', detail:'MESH-Probe 未安装对应的 Linux Harness。Windows 模型目录不能用于执行。' };
+    if (state === 'manifest') return { login:'unknown', detail:'MESH-Probe 的 ACP 启动清单缺失或无效，请检查安装。' };
     if (state === 'not_signed_in') return { login: 'missing', detail: 'Harness 运行环境未登录。' };
     if (state === 'ready' || state === 'needs_probe') return { login: 'configured',
       detail: state === 'ready' ? 'Harness 预检通过，账号身份和模型调用尚未验证。' : 'Harness 仍需独立执行检测，尚未验证账号身份。' };

@@ -59,11 +59,11 @@ const options = { executionMode: 'fast_direct', permissionLevel: 'read_only', bu
 const answer = '已核对只读检索结果。';
 
 // All connections, quota readings and adapters are in-memory fixtures.
-function fallbackRun(t: TestContext, response: Partial<ModelResponse> = {}, { limit = 22700, padding = '', automatic = false } = {}) {
+function fallbackRun(t: TestContext, response: Partial<ModelResponse> = {}, { limit = 22700, padding = '', automatic = false, meteredBackup = false } = {}) {
   const calls: string[] = [];
   let savedAtSettlement = false;
   const primary = { providerId: 'claude-code', modelId: 'lead', accountId: 'first', effort: 'default' } as const;
-  const backup = { providerId: 'deepseek-harness', modelId: 'helper', accountId: 'second',
+  const backup = { providerId: meteredBackup ? 'deepseek-harness' : 'minimax-code', modelId: 'helper', accountId: 'second',
     effort: 'default', autoSwitchOnQuota: true, costLimitUsd: null } as const;
   const studio = new Studio(':memory:', {
     'claude-code': { async check() {}, async complete() {
@@ -71,7 +71,7 @@ function fallbackRun(t: TestContext, response: Partial<ModelResponse> = {}, { li
       if (calls.length === 1) throw new StudioError('MODEL_AUTH', 'fixture unavailable');
       return { answer: 'fresh', input: 50, output: 17 };
     } },
-    'deepseek-harness': { async check() {}, async complete() {
+    [backup.providerId]: { async check() {}, async complete() {
       calls.push('backup');
       return { answer, input: 23500, output: 5996, ...response };
     } },
@@ -162,7 +162,13 @@ test('automatic subscription fallback keeps the actual model when reusing a sett
   assert.deepEqual(f.calls, ['primary', 'backup']);
   assert.equal(done.budget.spentTotal, 29496);
   const modes = f.read().modelToolModes as Record<string, { provider: string }>;
-  assert.ok(Object.values(modes).some(mode => mode.provider === 'deepseek-harness'));
+  assert.ok(Object.values(modes).some(mode => mode.provider === 'minimax-code'));
+});
+
+test('a legacy DSH subscription record cannot silently become an automatic paid fallback',async t=>{
+  const f=fallbackRun(t, {}, {automatic:true, meteredBackup:true});
+  assert.equal((await f.first).pause,'AUTH');
+  assert.deepEqual(f.calls,['primary']);
 });
 
 test('failed receipt invalidates the settled reply', async t => {

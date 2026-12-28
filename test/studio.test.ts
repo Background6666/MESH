@@ -1216,7 +1216,7 @@ test('执行工具适配器：注册表覆盖内置、配置和未知 Agent，�
     // probe evidence through useNeeds, and nothing below raises that.
     const harnesses = builtins.filter(item => item.kind === 'harness');
     assert.deepEqual(harnesses.map(item => [item.id, item.kind, item.launch, item.cost, item.invocable]),
-      [['deepseek-harness', 'harness', 'acp', 'subscription', true], ['minimax-code', 'harness', 'acp', 'subscription', true]]);
+      [['deepseek-harness', 'harness', 'acp', 'payg', true], ['minimax-code', 'harness', 'acp', 'subscription', true]]);
     assert.ok(harnesses.every(item => item.refusal === null && /MESH-Probe/.test(item.invocation ?? '') && /不走模型 API/.test(item.invocation ?? '')));
     assert.ok(!builtins.some(item => item.kind === 'api' && ['deepseek-harness', 'minimax-code'].includes(item.id)));
     // Without a verified MESH-Probe build: inventoried from nothing on the host (never located or started), refused, and
@@ -1229,7 +1229,7 @@ test('执行工具适配器：注册表覆盖内置、配置和未知 Agent，�
       assert.equal(check.inventory.executable, null, id);
       assert.equal(check.inventory.version, null, id);
       assert.equal(check.adapter.invocable, true, id);
-      assert.equal(check.adapter.cost, 'subscription', id);
+      assert.equal(check.adapter.cost, id === 'deepseek-harness' ? 'payg' : 'subscription', id);
       assert.equal(check.level, 'refused', id);
       assert.deepEqual(check.uses, { chat: false, boss: false, execute: false }, id);
       for (const use of ['chat', 'boss', 'execute'] as const) {
@@ -10623,7 +10623,7 @@ test('v1.8.3 多个提醒：倒计时按服务器时间，电脑和手机共用�
   }
 
   // The phone reaches reminders on the local listener and through the encrypted relay; the update API stays desktop-only.
-  const desktop = readFileSync(new URL('../src/desktop.ts', import.meta.url), 'utf8');
+  const desktop = readFileSync(new URL('../src/desktop.ts', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   const link = readFileSync(new URL('../src/mobile-link.ts', import.meta.url), 'utf8');
   assert.match(desktop, /'\/api\/deployment\/quota',\n  '\/api\/reminders',\n\]\);/);
   assert.match(desktop, /\/\^\\\/api\\\/reminders\\\/\[a-f0-9-\]\+\\\/\(\?:dismiss\|snooze\|delete\)\$\//);
