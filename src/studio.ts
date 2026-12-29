@@ -7,6 +7,7 @@ import type { ModelAdapter } from './models.ts';
 import { plainAnswer } from './readonly-reply.ts';
 import type { TextDriver, TextGrant } from './text-channel.ts';
 import { Store } from './store.ts';
+import { ModelProgress } from './model-progress.ts';
 import { intBetween, isExternalProvider, isHarnessProvider, requiredText, StudioError } from './types.ts';
 import type { BudgetTier, CustomPermissionPolicy, ExternalProvider, Member, MemberSettings, Model, ModelResponse, ModelSettings, PermissionLevel, Provider, SessionCumulativeUsage, ToolMode, WorkMode } from './types.ts';
 import { validateWorkspaceDir } from './workspace.ts';
@@ -80,6 +81,7 @@ export class Studio {
   readonly store: Store;
   private readonly modelAdapters: Record<Provider, ModelAdapter>;
   readonly accounts: Accounts;
+  readonly progress: ModelProgress;
   // Agent evidence gate (src/agent-check.ts), set by the desktop service: it throws AGENT_UNVERIFIED when the program
   // that would run has no evidence for the level this call needs. Without it nothing is checked (unit tests).
   // Only the desktop installs this gate. It requires both host read access and a live project grant.
@@ -91,6 +93,7 @@ export class Studio {
   constructor(databasePath: string, customAdapters?: Partial<Record<Provider, ModelAdapter>>,
     accountOptions?: { root: string; services?: ConstructorParameters<typeof Accounts>[2] }) {
     this.store = new Store(databasePath);
+    this.progress = new ModelProgress(this.store.db);
     this.accounts = new Accounts(
       this.store,
       accountOptions?.root ?? (databasePath && databasePath !== ':memory:' ? dirname(databasePath) : null),
@@ -524,7 +527,7 @@ export class Studio {
     projectId: string,
     memberId: string,
     text: string,
-    onRetry?: () => void | boolean,
+    onRetry?: (code: string) => void | boolean,
     cloud?: CloudRun,
     meta?: {
       permissionLevel?: PermissionLevel;
@@ -552,6 +555,7 @@ export class Studio {
       onCallStart?: (callId: string) => void;
       onMetered?: (reply: MeteredModelResponse) => void;
       textGrant?: TextGrant;
+      cliDeadlineMs?: number;
     },
   ) {
     if (meta?.signal?.aborted) throw new StudioError('RUN_STOPPED', '已停止当前运行。');
@@ -674,6 +678,11 @@ export class Studio {
       level: meta?.permissionLevel ?? 'read_only', custom: meta?.customPolicy ?? null,
     }, meta?.toolMode);
     if (codexPlatform) execution.toolMode = 'platform';
+    if (meta?.cliDeadlineMs && meta.signal && meta.permissionLevel === 'read_only' && execution.toolMode === 'platform'
+        && !meta.workDir && !meta.requireResume && !meta.resumeSessionId && !meta.allowHostWide
+        && ['antigravity','claude-code','codex'].includes(model.provider)) {
+      execution.cliDeadlineMs = meta.cliDeadlineMs;
+    }
     if (meta?.allowNativeSubagents !== undefined) execution.allowNativeSubagents = meta.allowNativeSubagents;
     if (meta?.maxTurns !== undefined) execution.maxTurns = meta.maxTurns;
     if (meta?.maxAllowedOutput !== undefined) execution.maxOutputTokens = model.maxOutput;
@@ -693,18 +702,21 @@ export class Studio {
     }
     for (let attempt = 1; attempt <= 2; attempt++) {
       this.store.db.prepare('UPDATE calls SET attempts=? WHERE id=?').run(attempt, callId);
+      const tracking = meta?.runId
+        ? this.progress.start(projectId,meta.runId,callId,member.id,model.provider,attempt,meta.signal) : undefined;
       let result;
       try {
         if (meta?.signal?.aborted) throw new StudioError('RUN_STOPPED', '已停止当前运行。');
         result = textGrant
-          ? await textGrant.driver.reply(textGrant.binding.modelId, prompt, model.maxOutput, meta?.signal)
+          ? await textGrant.driver.reply(textGrant.binding.modelId, prompt, model.maxOutput, meta?.signal, tracking?.report)
           : await this.modelAdapters[model.provider].complete(model, {
           project: meta?.workDir ? { ...project, workspaceDir: meta.workDir } : project,
           member,
           prompt,
           permissionLevel: meta?.permissionLevel,
           budgetTier: meta?.budgetTier,
-          execution,
+          execution: tracking && ['claude-code','antigravity','codex','ollama','mock'].includes(model.provider)
+            ? {...execution,onProgress:tracking.report} : execution,
         });
         if (!textGrant && !result.answer.trim()) throw new StudioError('MODEL_RESPONSE', '模型没有返回可用内容。');
         if (execution.requireResume && (result.sessionId !== execution.resumeSessionId || result.sessionResumed !== true)) {
@@ -712,6 +724,7 @@ export class Studio {
         }
       } catch (error) {
         const code = error instanceof StudioError ? error.code : 'UNEXPECTED';
+        tracking?.finish(code);
         if (code === 'RUN_STOPPED' || meta?.signal?.aborted) {
           this.store.db.prepare(`UPDATE calls SET finished_at=?, status='FAILED',
             error_code='RUN_STOPPED', error_message='已停止当前运行。' WHERE id=?`).run(new Date().toISOString(), callId);
@@ -724,7 +737,7 @@ export class Studio {
           || (code === 'MODEL_CLI' && /temporar|timed? out|interrupted|broken pipe|no output|tool.*failed|工具.*失败/i.test(error instanceof Error ? error.message : '')));
         const canRetryExternal = external && (code === 'MODEL_BUSY' || cliTransient) && (!cloud || cloud.unlimited || cloud.remaining > 0);
         // A resumed session may already have stored the prompt when its receipt was lost.
-        if (!textGrant && !execution.requireResume && !execution.requireIsolatedClaude && !execution.isolatedCodexAccount && meta?.costLimitUsd == null && attempt === 1 && (external ? canRetryExternal : retryable) && onRetry?.() !== false) {
+        if (!textGrant && !execution.requireResume && !execution.requireIsolatedClaude && !execution.isolatedCodexAccount && meta?.costLimitUsd == null && attempt === 1 && (external ? canRetryExternal : retryable) && onRetry?.(code) !== false) {
           let reserved = !external;
           if (external) {
             try {
@@ -785,6 +798,7 @@ export class Studio {
       };
       const invalidText = textGrant && !plainAnswer(reply.answer,reply,true);
       const invalidReason = '没有收到完整纯文本答复，未执行工具，未自动重试。';
+      tracking?.finish(invalidText ? 'TEXT_RESPONSE' : undefined,reply.answer,reply.output);
       this.store.atomic(() => {
         if (meta?.costLimitUsd != null && turnInput != null && turnOutput != null) {
           const upper = (turnInput * 50 + turnOutput * 200) / 1_000_000;

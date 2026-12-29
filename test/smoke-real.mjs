@@ -158,7 +158,16 @@ async function openBrowser() {
       + '; field.dispatchEvent(new Event("input",{bubbles:true})); return true; })()');
   };
   const go = path => cdp('Page.navigate', { url: /^https?:\/\//.test(path) ? path : origin + path });
-  return { cdp, evaluate, wait, click, set, go };
+  // Page.reload may resolve while selectors still match the previous document.
+  // Wait for the replacement document independently of the state under test.
+  const reload = async () => {
+    const previous = await evaluate('performance.timeOrigin');
+    assert.ok(Number.isFinite(previous), 'Missing time origin before reload');
+    await cdp('Page.reload', { ignoreCache: true });
+    await until('replacement document loaded', () =>
+      evaluate('performance.timeOrigin !== ' + previous + ' && document.readyState === "complete"'));
+  };
+  return { cdp, evaluate, wait, click, set, go, reload };
 }
 
 function chooseModel(account, expected) {
@@ -193,12 +202,12 @@ async function checkBrowser(ui, workspaceDir, antigravityAccountId) {
   await ui.wait('[data-open-tool="connect"]');
   await ui.click('[data-set-lang="en"]');
   await until('English desktop UI', () => ui.evaluate('document.documentElement.lang.startsWith("en")'));
-  await ui.cdp('Page.reload', { ignoreCache: true });
+  await ui.reload();
   await ui.wait('[data-open-tool="connect"]');
   assert.equal(await ui.evaluate('document.documentElement.lang.startsWith("en")'), true);
   await ui.click('[data-set-lang="zh"]');
   await until('Chinese desktop UI', () => ui.evaluate('document.documentElement.lang.startsWith("zh")'));
-  await ui.cdp('Page.reload', { ignoreCache: true });
+  await ui.reload();
   await ui.wait('[data-open-tool="connect"]');
   assert.equal(await ui.evaluate('document.documentElement.lang.startsWith("zh")'), true);
   await until('initial account list populated', () => ui.evaluate('Number(document.querySelector("#homeConnectAiBtn .home-cta-count")?.textContent) >= 2'), 35_000);
@@ -640,7 +649,7 @@ async function checkRemoteMobileBrowser(ui, fixtureUrl) {
   await until('browser reconnects on a new socket', () => ui.evaluate(
     'window.meshMobileLink.online() === true && window.testRemoteSocket !== window.testPreviousSocket',
   ));
-  await ui.cdp('Page.reload', { ignoreCache: true });
+  await ui.reload();
   await until('browser restores IndexedDB pairing after reload', () => ui.evaluate(
     'Boolean(window.meshMobileLink?.online() && !document.querySelector("#app-shell").hidden)',
   ));
@@ -1402,6 +1411,9 @@ async function exerciseGit(label, fixture, prompt, expectedFiles, minTests, dead
     throw new Error(error.message + '\nEvents: ' + JSON.stringify(events) + '\nCLI calls: ' + JSON.stringify(calls), { cause: error });
   });
   const settings = snapshot.runMeta[id];
+  const received = settings.modelProgress.filter(p => p.status === 'finished' && p.answerChars > 0 && p.finishedAt >= p.startedAt);
+  assert.ok(received.length > 0, 'No real model progress receipt in the workflow snapshot');
+  console.log('PASS real model progress receipts: ' + received.length);
   assert.equal(settings.permissionLevel, 'workspace');
   assert.equal(settings.allowHostWide, false);
   const engineer = snapshot.members.find(member => member.role === 'GENERAL_LEADER');
@@ -1902,7 +1914,7 @@ async function main() {
   const browserFixture = seedRepo('browser-fixture', { 'readme.md': '# Browser smoke\n' });
   await checkBrowser(ui, browserFixture.path, a.account.id);
   const completedProject = await exerciseGit('A', tiny,
-    'Fix math.js so its exported function adds a and b. Change math.js only. Run exactly node --test math.test.js without chaining any other command. Return the changed file and actual test result.',
+    'Fix math.js so its exported function adds a and b. Change math.js only. Run exactly node --test math.test.js without chaining any other command. In your final reply include the complete final contents of math.js as plain text, plus the actual test command and its observed result. A filename alone is insufficient.',
     // Leave time for up to two write reminders and the independent review when the CLI is slow.
     ['math.js'], 1, 120000, general, reviewer, ui);
   if (scope === 'both') {

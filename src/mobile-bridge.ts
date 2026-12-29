@@ -94,6 +94,7 @@ export type SnapshotLike = {
     updatedAt?: string;
   }>;
   runMeta?: Record<string, {
+    modelProgress?: Array<{ startedAt: number; lastActivityAt: number | null; finishedAt: number | null }>;
     awaitingPlanApproval?: boolean;
     planPreview?: string | null;
     staffingDecision?: string | null;
@@ -380,6 +381,7 @@ export function extractProjectBlockers(
   if (latestRun.state === 'RUNNING' && pendingApprovals.length === 0 && !meta?.awaitingPlanApproval && !isBudgetExceeded) {
     const timestamps = [
       Date.parse(latestRun.started),
+      ...(meta?.modelProgress ?? []).map(p => p.finishedAt ?? p.lastActivityAt ?? p.startedAt),
       cp?.updatedAt ? Date.parse(cp.updatedAt) : Number.NaN,
       lastEvent?.time ? Date.parse(lastEvent.time) : Number.NaN,
     ].filter(Number.isFinite);
@@ -398,14 +400,14 @@ export function extractProjectBlockers(
     if (!dismissedIds?.has(id)) {
       const detail = isLoopPaused
         ? (meta?.issue?.reason || '检测到循环执行或重复停滞，已暂停等待处理。可切换续跑或停止任务。')
-        : `当前任务已连续 ${stalledSeconds} 秒无新进展，可能发生卡顿或超时，可尝试切换续跑或停止任务。`;
+        : `已连续 ${stalledSeconds} 秒未收到可验证的进展。部分客户端只在完成时返回，暂时无法判断是否仍在生成。`;
       out.push({
         id,
         kind: 'stalled',
         projectId,
         projectName,
         runId,
-        title: isLoopPaused ? `运行卡住：检测到循环停滞` : `运行卡住：${projectName} 长时间无进展`,
+        title: isLoopPaused ? `运行卡住：检测到循环停滞` : `疑似停滞 · ${projectName}`,
         detail: detail.slice(0, 400),
         actions: ['switch_resume', 'stop'],
         createdAt: cp?.updatedAt || lastEvent?.time || latestRun.started || nowIso,

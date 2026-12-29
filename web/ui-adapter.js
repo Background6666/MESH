@@ -1336,6 +1336,18 @@ export function createStudioAdapter(onChange) {
   return new URLSearchParams(location.search).get('demo') === '1' ? createDemoAdapter(onChange) : createLiveAdapter(onChange);
 }
 
+function localFaultReports() {
+  if (!['http:', 'https:'].includes(location.protocol)
+      || !['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)) return null;
+  const options = { mode: 'same-origin', redirect: 'error', cache: 'no-store' };
+  return {
+    list: () => request('/api/fault-reports', undefined, options),
+    read: id => request('/api/fault-reports/read', { id }, options),
+    ack: id => request('/api/fault-reports/ack', { id }, options),
+    open: () => request('/api/fault-reports/open', {}, options),
+  };
+}
+
 function createLiveAdapter(onChange) {
   const state = {
     providers: liveProviders.map(p => ({ ...p, models: [] })), accounts: [], projects: [], groups: [], alerts: [],
@@ -1456,6 +1468,15 @@ function createLiveAdapter(onChange) {
         const reqs = JSON.parse(e.text);
         if (Array.isArray(reqs)) return `申请本轮临时增员 ${reqs.length} 人：${reqs.map(r => r.name || r.role || '成员').join('、')}`;
       } catch {}
+    }
+    if (e.kind === 'CONTEXT_READY') {
+      try {
+        const info = JSON.parse(e.text);
+        if (Number.isSafeInteger(info.contextMs) && Number.isSafeInteger(info.skillsMs)) {
+          return `上下文准备 ${info.contextMs} ms，其中技能匹配 ${info.skillsMs} ms`;
+        }
+      } catch {}
+      return '上下文已准备';
     }
     if (e.kind === 'DEADLINE_ALARM') {
       const alarm = parseDeadlineAlarmEvent(e);
@@ -1883,15 +1904,21 @@ function createLiveAdapter(onChange) {
         if (edge) { edge.status = 'error'; edge.detail = alert.reason; }
         else edges.push({ id: alert.targetId, from: alert.fromMemberId, to: alert.toMemberId, kind: 'handoff', status: 'error', label: '交流失败', detail: alert.reason });
       }
-      const deadlineAlarmEvent = chk?.pauseKind === 'DEADLINE'
-        ? runEvents.findLast(e => e.kind === 'DEADLINE_ALARM')
-        : null;
+      // Older versions could overwrite the checkpoint with USER when a controller
+      // stopped a paused run. Only use the latest uninterrupted deadline here.
+      const lastDeadlineOrResume = runEvents.findLast(e => ['DEADLINE_ALARM','RUN_RESUMED','AUTO_RESUMED'].includes(e.kind));
+      const stoppedAtDeadline = stateStatus === 'stopped' && (lastDeadlineOrResume?.kind === 'DEADLINE_ALARM'
+        || (!lastDeadlineOrResume && chk?.pauseKind === 'DEADLINE'));
+      const deadlineAlarmEvent = (chk?.pauseKind === 'DEADLINE' || stoppedAtDeadline)
+        && lastDeadlineOrResume?.kind === 'DEADLINE_ALARM' ? lastDeadlineOrResume : null;
       const deadlineAlarm = deadlineAlarmEvent ? parseDeadlineAlarmEvent(deadlineAlarmEvent) : null;
+      if (stoppedAtDeadline && deadlineAlarm) deadlineAlarm.message = '运行已到截止时间，本轮已停止。';
       const deadlineAt = chk?.deadlineAt ?? runMeta?.deadlineAt ?? deadlineAlarm?.deadlineAt ?? null;
       const deadlineMinutes = runMeta?.deadlineMinutes ?? null;
       return {
         id: row.id, round: data.runs.length - index, prompt: row.prompt, startedAt: row.started, status: stateStatus,
         textOnly: !!runMeta?.textOnly,
+        modelProgress: runMeta?.modelProgress ?? [],
         restartTarget: runMeta?.restartTarget ?? null,
         hasDirectEvent: runEvents.some(e => e.kind === 'SESSION_DIRECT'),
         reviewStatus: row.state === 'APPROVED' ? 'approved' : row.state === 'REJECTED' ? 'rejected' : 'unreviewed',
@@ -1903,7 +1930,7 @@ function createLiveAdapter(onChange) {
         budgetCachedTokens: runMeta?.tokenBudget?.spentCached ?? 0,
         budgetHardLimit: runMeta?.tokenBudget?.hardLimit ?? null,
         budgetUnlimited: Boolean(runMeta?.tokenBudget?.unlimited),
-        pauseKind: chk?.pauseKind ?? null,
+        pauseKind: stoppedAtDeadline ? 'DEADLINE' : chk?.pauseKind ?? null,
         deadlineAt,
         deadlineMinutes,
         worktree: runMeta?.worktree ?? null,
@@ -2035,7 +2062,7 @@ function createLiveAdapter(onChange) {
               : runMeta?.staffingDecision === 'pending' ? '等待确认本轮增员'
               : chk?.pauseKind === 'DEADLINE' ? '⏰ 闹钟到点 · 检查点已保存' : '检查点已保存';
           }
-          if (stateStatus === 'stopped') return '已由用户停止';
+          if (stateStatus === 'stopped') return stoppedAtDeadline ? '已到截止时间' : '已停止';
           if (stateStatus === 'completed') {
             if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
               return `已完成 · 用时 ${formatDurationCn((endMs - startMs) / 1000)}`;
@@ -2302,6 +2329,7 @@ function createLiveAdapter(onChange) {
       return getProject(project.id);
     },
     sessionHub: (id,input) => request(endpoint(id) + '/session-hub',input),
+    faultReports: localFaultReports(),
     diagnostics: (id, runId) => request(endpoint(id) + '/diagnostics', runId ? { runId } : {}),
     claudeRuntimeCheck: () => request('/api/claude-runtime-check', {}),
     accountReadiness: accountId => request('/api/account-readiness',{accountId}),

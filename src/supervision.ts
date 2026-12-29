@@ -130,6 +130,12 @@ export function supervisionEvidence(studio: Studio, projectId: string, runId: st
     b.record(u.at, 'MODEL_CALL', '本轮共调用模型 ' + calls + ' 次');
   }
 
+  for (const sample of studio.progress.forRun(projectId, runId)) {
+    const member = byMember.get(sample.memberId);
+    const at = sample.finishedAt ?? sample.lastActivityAt ?? sample.startedAt;
+    if (member && Number.isSafeInteger(at) && Math.abs(at) <= 8640000000000000 &&
+        (!member.data.lastAt || at > Date.parse(member.data.lastAt))) member.data.lastAt = new Date(at).toISOString();
+  }
   const members: Record<string, MemberEvidence> = Object.create(null);
   for (const [id, b] of byMember) {
     const { data, task, test } = b;

@@ -18,6 +18,7 @@ const approvalState = vocabulary('PENDING APPROVED_ONCE DENIED EXPIRED');
 const phase = vocabulary('PLAN AREAS SUMMARY REVIEW REVISION DONE');
 const pause = vocabulary('QUOTA BUDGET AUTH CLI USER LOOP APPROVAL ERROR DEADLINE BLOCKER');
 const code = vocabulary(`
+  MODEL_CREDITS_REQUIRED MODEL_OUTPUT_LIMIT TEXT_RESPONSE TEXT_TIMEOUT TEXT_MODEL_UNAVAILABLE TEXT_UNAVAILABLE
   MODEL_AUTH MODEL_BUSY MODEL_CLI MODEL_CONNECTION MODEL_HTTP MODEL_NOT_FOUND MODEL_OFFLINE MODEL_QUOTA
   MODEL_RESPONSE MODEL_SESSION_RESUME MODEL_TIMEOUT MODEL_FAILED MODEL_REFUSAL MODEL_REFUSED CLAUDE_REFUSAL
   CLAUDE_REFUSED MODEL_PERMISSION_DENIED MODEL_TRUNCATED MODEL_EMPTY_RESPONSE AGENT_UNVERIFIED HARNESS_DENIED
@@ -25,13 +26,15 @@ const code = vocabulary(`
   CLOUD_NOT_AUTHORIZED CONTEXT_LIMIT PROMPT_TOO_LONG TOKEN_BUDGET_EXCEEDED LOOP_DETECTED RUN_STOPPED
   NATIVE_SESSION_MISMATCH NATIVE_SESSION_PERMISSION WORKTREE_CONFLICT SCOPE_VIOLATION UNEXPECTED
 `);
+// Keep the TXT writer under the same closed error-code vocabulary as JSON.
+export const safeDiagnosticCode = code;
 const kind = vocabulary(`
-  USER USER_STEER USER_STEER_APPLIED STEER_APPLIED SESSION_DIRECT SESSION_RESUMED MEMORY_COMMAND
+  WORKING CONTEXT_READY USER USER_STEER USER_STEER_APPLIED STEER_APPLIED SESSION_DIRECT SESSION_RESUMED MEMORY_COMMAND
   RUN_POLICY PLAN PLAN_APPROVAL_REQUIRED PLAN_APPROVED ASSIGN REPORT SUBMIT SELF_CHECK_SUBMIT REVIEW
   REJECTED APPROVED FINAL_REPLY REVISION_REQUEST SELF_VERIFY_RESULT DELIVERY_CHECK PEER_MESSAGE PEER_REPLY
   TASK_DEPENDENCY TASK_BLOCKED TASK_DONE TASK_SKIPPED TASK_RECLAIMED MODEL_CALL MODEL_FAILED MODEL_SKIPPED
   MODEL_REFUSAL MODEL_REFUSED CLAUDE_REFUSAL CLAUDE_REFUSED RETRY REROUTE ACCOUNT_HANDOFF QUOTA_HANDOFF
-  AUTO_FAILOVER AUTO_RESUMED AUTO_RESUME_SCHEDULED QUOTA_RECOVERED QUOTA_NOT_RECOVERED
+  AUTO_FAILOVER AUTO_RESUMED AUTO_RESUME_SKIPPED AUTO_RESUME_SCHEDULED QUOTA_RECOVERED QUOTA_NOT_RECOVERED
   BUDGET_UPDATED BUDGET_WARNING DEADLINE_ALARM LOOP_WARNING LOOP_DETECTED PREFLIGHT_OK PREFLIGHT_FAILED
   PROJECT_PAUSED RUN_ALERT RUN_RESUMED PROJECT_STOPPED ERROR APPROVAL_REQUIRED APPROVAL_GRANTED APPROVAL_DENIED
   POLICY_DENIED PERMISSION_UPDATED PERMISSION_DOWNGRADED LOCK_WAIT LOCK_ACQUIRED LOCK_RELEASED
@@ -71,8 +74,17 @@ function hint(value: unknown) {
 
 function eventDetails(eventKind: string, sample: unknown): {
   errorCode?: string | null; provider?: string | null; hint?: string | null; need?: string;
+  contextMs?:number; skillsMs?:number;
 } {
   if (typeof sample !== 'string') return {};
+  if (eventKind === 'CONTEXT_READY') {
+    try {
+      const {contextMs, skillsMs} = JSON.parse(sample);
+      if (Number.isSafeInteger(contextMs) && Number.isSafeInteger(skillsMs)
+          && contextMs <= 86400000 && contextMs >= skillsMs && skillsMs >= 0) return {contextMs,skillsMs};
+    } catch { /* Untrusted event metadata is never exported verbatim. */ }
+    return {};
+  }
   if (['REPORT', 'SUBMIT', 'SELF_CHECK_SUBMIT', 'FINAL_REPLY'].includes(eventKind)) return { hint: hint(sample) };
   let reason = sample;
   let errorCode = null, source = null;
@@ -131,19 +143,27 @@ export function buildDiagnosticExport(studio: Studio, projectId: string, runId?:
     const usage = db.prepare(`SELECT count(*) n, count(*) FILTER (WHERE c.status='FAILED') failed,
       total(min(100000,max(0,c.attempts))) attempts,
       total(min(100000,max(0,c.attempts-1)) + (l.is_retry=1)) retries ` + callJoin).get(projectId, key)!;
+    const progress = studio.progress?.forRun(projectId, key, limits.calls * 2) ?? [];
+    const stamp = (n:number|null) => n != null && Number.isSafeInteger(n) && Math.abs(n) <= 8640000000000000 ? offset(new Date(n).toISOString()) : null;
+    const count = (n:number|null) => n != null && Number.isSafeInteger(n) && n >= 0 ? n : null;
     const calls = db.prepare(`SELECT c.id,c.member_id,c.provider,c.status,c.attempts,c.started_at,c.finished_at,c.error_code,
       CASE WHEN c.status='FAILED' THEN substr(c.error_message,1,1024) END sample,t.id task_id,l.is_retry `
       + callJoin + ' ORDER BY c.rowid DESC LIMIT ?').all(projectId, key, limits.calls).reverse().map(c => ({
         id: call(c.id), task: task(c.task_id), member: member(c.member_id), provider: provider(c.provider),
         status: callState(c.status), attempts: Math.min(100000, Math.max(0, Number(c.attempts))), retry: c.is_retry === 1,
         atMs: offset(c.started_at), durationMs: elapsed(c.started_at, c.finished_at),
+        progress: progress.filter(s => s.callId === c.id).reverse().map(s => ({
+          attempt: count(s.attempt), status: s.status, atMs: stamp(s.startedAt),
+          lastActivityMs: stamp(s.lastActivityAt), lastClientWriteMs: stamp(s.lastClientAt), lastOutputMs: stamp(s.lastOutputAt), finishedMs: stamp(s.finishedAt),
+          chars: count(s.answerChars), outputTokens: count(s.outputTokens), errorCode: s.errorCode ? code(s.errorCode) : null,
+        })),
         errorCode: c.error_code == null ? null : code(c.error_code), hint: hint(c.sample),
       }));
 
     const eventCount = Number(db.prepare('SELECT count(*) n FROM studio_events WHERE run_id=?').get(key)!.n);
     // Event IDs are global. Reconstruct local sequence numbers before exporting.
     const events = db.prepare(`SELECT kind,from_id,to_id,time,
-      CASE WHEN kind IN ('REPORT','SUBMIT','SELF_CHECK_SUBMIT','FINAL_REPLY','ERROR','MODEL_FAILED','RUN_ALERT','TASK_BLOCKED','PROJECT_PAUSED','ACCOUNT_HANDOFF','QUOTA_HANDOFF')
+      CASE WHEN kind IN ('CONTEXT_READY','REPORT','SUBMIT','SELF_CHECK_SUBMIT','FINAL_REPLY','ERROR','MODEL_FAILED','RUN_ALERT','TASK_BLOCKED','PROJECT_PAUSED','ACCOUNT_HANDOFF','QUOTA_HANDOFF')
         THEN substr(text,1,2048) END sample
       FROM studio_events WHERE run_id=? ORDER BY id DESC LIMIT ?`).all(key, limits.events).reverse().map((e, j, rows) => ({
         seq: eventCount - rows.length + j + 1, atMs: offset(e.time), kind: kind(e.kind),
@@ -173,6 +193,7 @@ export function buildDiagnosticExport(studio: Studio, projectId: string, runId?:
       tasks: counts.tasks - tasks.length, approvals: counts.approvals - approvals.length,
     };
     const activity = [checkpoint?.atMs, ...events.map(e => e.atMs),
+      ...progress.map(p => stamp(p.finishedAt ?? p.lastActivityAt ?? p.startedAt)),
       ...[...calls, ...tasks, ...approvals].map(row => row.atMs == null ? null : row.atMs + (row.durationMs ?? 0))]
       .filter((ms): ms is number => ms != null);
     return {

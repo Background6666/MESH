@@ -2964,6 +2964,203 @@ test('原生模式按权限选择，只读搜索禁用写入和 Shell，公开�
   }
 });
 
+test('限时直通：正常静默 301、481、599 秒仍可交卷，普通任务保留静默超时', async t => {
+  // Simulate time passing before any child I/O. This is a real local process, never a model.
+  const dir = mkdtempSync(join(tmpdir(), 'mesh-quiet-cli-'));
+  const controller = new AbortController();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const ask = async (elapsed: number, timeout: number, deadlineMs?: number) => {
+    const result = runCli('claude-code', process.execPath, ['-e', "process.stdout.write('answer')"],
+      dir, timeout, '', undefined, controller.signal, { deadlineMs });
+    t.mock.timers.tick(elapsed);
+    return result;
+  };
+  try {
+    await assert.rejects(ask(301_000,300_000), {code:'MODEL_TIMEOUT'});
+    await assert.rejects(ask(481_000,600_000), {code:'MODEL_TIMEOUT'});
+    const limit = Date.now() + 600_000;
+    for (const elapsed of [301_000,481_000,599_000]) assert.equal(await ask(elapsed,300_000,limit),'answer');
+    await assert.rejects(ask(301_000,300_000,Date.now()+3600_000), {code:'MODEL_TIMEOUT'});
+  } finally {
+    t.mock.timers.reset();
+    controller.abort();
+    rmSync(dir,{recursive:true,force:true,maxRetries:3});
+  }
+});
+
+test('限时直通：只读单人平台模式把绝对截止时间传给 CLI，真实故障重试记录首错', async () => {
+  for (const provider of ['antigravity','claude-code','codex'] as const) {
+    const seen: (number|undefined)[] = [];
+    const adapter: ModelAdapter = {
+      async check() {},
+      async complete(_model, {execution}) {
+        seen.push(execution?.cliDeadlineMs);
+        if (seen.length===2) throw new StudioError('MODEL_BUSY','private-diagnostic');
+        return {answer:'offline answer',input:7,output:4};
+      },
+    };
+    const studio = new Studio(':memory:',{[provider]:adapter});
+    const workflow = new Workflow(studio);
+    try {
+      const model = studio.saveExternal(provider,'offline-model','Offline');
+      const project = studio.createProject({name:'定时交卷',goal:'离线验证',workMode:'chat',
+        general:{name:'总负责',modelId:model.id}});
+      const until = Date.now()+600_000;
+      for (const deadlineAt of [new Date(until).toISOString(),undefined]) {
+        const runId = workflow.start(project.id,'输出纯文本',undefined,undefined,
+          {executionMode:'fast_direct',toolMode:'platform',permissionLevel:'read_only',deadlineAt,disallowPayg:true});
+        const result=await waitForRunState(workflow,project.id,runId,['COMPLETED','FAILED','PAUSED']);
+        assert.equal(result.run.state,'COMPLETED');
+        const retries=result.snap.events.filter(e=>e.run_id===runId && e.kind==='RETRY');
+        assert.equal(retries.length,deadlineAt?0:1);
+        if (!deadlineAt) {
+          assert.match(retries[0].text,/MODEL_BUSY/);
+          assert.doesNotMatch(retries[0].text,/private-diagnostic/);
+        } else assert.deepEqual(seen,[until]);
+      }
+      assert.deepEqual(seen,[until,undefined,undefined]);
+    } finally {studio.close();}
+  }
+});
+
+test('限时直通：第 600 秒按原截止时间暂停，迟到的内容不交付也不补发', async t => {
+  const now=Date.now(), deadline=now+600_000;
+  let release!:()=>void;
+  const held=new Promise<void>(resolve=>{ release=resolve; });
+  let signal:AbortSignal|undefined, count=0;
+  const adapter:ModelAdapter={
+    async check(){},
+    async complete(_model,{execution}) {
+      count++;
+      signal=execution?.signal;
+      await held;
+      return {answer:'late answer',input:5,output:2};
+    }
+  };
+  const studio=new Studio(':memory:',{'claude-code':adapter});
+  const workflow=new Workflow(studio);
+  try {
+    const model=studio.saveExternal('claude-code','offline','Offline');
+    const project=studio.createProject({name:'到点交卷',goal:'检查截止时的迟到回复',workMode:'chat',
+      general:{name:'负责人',modelId:model.id}});
+    t.mock.timers.enable({apis:['Date','setTimeout'],now});
+    const id=workflow.start(project.id,'输出纯文本',undefined,undefined,{
+      deadlineAt:new Date(deadline).toISOString(),permissionLevel:'read_only',executionMode:'fast_direct',
+      toolMode:'platform',disallowPayg:true});
+    for(let i=0;i<500 && !signal;i++) await new Promise(resolve=>setImmediate(resolve));
+    assert.ok(signal);
+    t.mock.timers.tick(599_000);
+    assert.equal(signal.aborted,false);
+    t.mock.timers.tick(1000);
+    assert.equal(signal.aborted,true);
+    t.mock.timers.reset();
+    release();
+    for(let i=0;i<100 && studio.calls(project.id)[0]?.status==='RUNNING';i++) await delay(10);
+    const snap=workflow.snapshot(project.id);
+    const row=snap.runs.find(r=>r.id===id);
+    assert.equal(row?.state,'PAUSED');
+    assert.ok(!row?.artifact);
+    assert.equal(count,1);
+    assert.equal(snap.events.filter(e=>e.kind==='DEADLINE_ALARM').length,1);
+    assert.equal(snap.events.some(e=>['RETRY','FINAL_REPLY','AUTO_FAILOVER','AUTO_RESUME'].includes(e.kind)),false);
+    assert.equal(studio.calls(project.id)[0]?.error_code,'RUN_STOPPED');
+  } finally {
+    t.mock.timers.reset();
+    release();
+    studio.close();
+  }
+});
+
+for (const timing of ['截止后立即', '截止且调用退出后', '截止前手动'] as const) {
+  test(`限时直通：${timing}停止保留真实原因且不自动续跑`, async t => {
+    const expired = timing !== '截止前手动';
+    const held = Promise.withResolvers<void>();
+    let signal: AbortSignal | undefined;
+    const studio = new Studio(':memory:', { antigravity: {
+      async check() {},
+      async complete(_model, { execution }) {
+        signal = execution?.signal;
+        await held.promise;
+        throw new StudioError('RUN_STOPPED', '调用已取消');
+      },
+    } });
+    const workflow = new Workflow(studio);
+    try {
+      const model = studio.saveExternal('antigravity', 'offline', 'Offline');
+      const project = studio.createProject({ name: '停止原因', goal: '核对检查点', workMode: 'chat',
+        general: { name: '负责人', modelId: model.id } });
+      const now = Date.now(), deadlineAt = new Date(now + 600_000).toISOString();
+      t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+      const id = workflow.start(project.id, '离线测试', undefined, undefined, {
+        deadlineAt, permissionLevel: 'read_only', executionMode: 'fast_direct', toolMode: 'platform', disallowPayg: true,
+      });
+      for (let i = 0; i < 500 && !signal; i++) await new Promise(resolve => setImmediate(resolve));
+      assert.ok(signal);
+      t.mock.timers.tick(expired ? 600_000 : 599_000);
+      assert.equal(signal.aborted, expired);
+      if (expired) assert.equal(workflow.runCheckpoint(project.id, id).pauseKind, 'DEADLINE');
+      if (timing !== '截止且调用退出后') workflow.stop(project.id, id);
+      assert.ok(signal.aborted);
+      held.resolve();
+      for (let i = 0; i < 500 && workflow.isRunActive(id); i++) await new Promise(resolve => setImmediate(resolve));
+      assert.equal(workflow.isRunActive(id), false);
+      workflow.stop(project.id, id);
+      t.mock.timers.tick(60_000);
+      const snap = workflow.snapshot(project.id);
+      assert.equal(snap.runs[0].state, 'STOPPED');
+      assert.equal(snap.checkpoints[id].pauseKind, expired ? 'DEADLINE' : 'USER');
+      assert.equal(snap.checkpoints[id].blockedTask, expired ? '运行截止时间已到' : '手动停止');
+      assert.equal(snap.checkpoints[id].deadlineAt, deadlineAt);
+      const stops = snap.events.filter(e => e.kind === 'PROJECT_STOPPED');
+      assert.equal(stops.length, 1);
+      if (expired) {
+        assert.match(stops[0].text, /截止/);
+        assert.doesNotMatch(stops[0].text, /用户|手动/);
+        assert.match(String(snap.tasks[0].summary), /截止/);
+      } else assert.match(stops[0].text, /用户/);
+      assert.equal(snap.events.filter(e => e.kind === 'DEADLINE_ALARM').length, Number(expired));
+      assert.ok(!snap.events.some(e => ['AUTO_RESUME_SCHEDULED', 'AUTO_RESUMED', 'RETRY'].includes(e.kind)));
+      assert.equal(studio.calls(project.id).length, 1);
+      assert.equal(studio.calls(project.id)[0].attempts, 1);
+    } finally {
+      held.resolve();
+      t.mock.timers.reset();
+      studio.close();
+    }
+  });
+}
+
+test('限时直通：掉线后自动续跑不得清除已过的截止时间，仍支持本人手动继续', async t => {
+  let calls=0;
+  const adapter:ModelAdapter={async check(){},async complete(){
+    if(++calls===1) throw new StudioError('MODEL_OFFLINE','offline');
+    return {answer:'manual',input:1,output:1};
+  }};
+  const studio=new Studio(':memory:',{'claude-code':adapter});
+  const workflow=new Workflow(studio,{autoResumeDelayMs:60_000});
+  try {
+    const model=studio.saveExternal('claude-code','offline','Offline');
+    const project=studio.createProject({name:'离线重连',goal:'不延长截止时间',workMode:'chat',
+      general:{name:'负责人',modelId:model.id}});
+    const until=Date.now()+600_000;
+    const id=workflow.start(project.id,'输出纯文本',undefined,undefined,{executionMode:'fast_direct',toolMode:'platform',
+      permissionLevel:'read_only',deadlineAt:new Date(until).toISOString(),disallowPayg:true});
+    await waitForRunState(workflow,project.id,id,['PAUSED']);
+    for(let i=0;i<100 && !workflow.snapshot(project.id).events.some(e=>e.kind==='AUTO_RESUME_SCHEDULED');i++) await delay(10);
+    assert.ok(workflow.snapshot(project.id).events.some(e=>e.kind==='AUTO_RESUME_SCHEDULED'));
+    t.mock.method(Date,'now',()=>until+1);
+    await assert.rejects(workflow.resume(project.id,id,undefined,{autoResumeAttempt:1}),{code:'DEADLINE_EXPIRED'});
+    const snap=workflow.snapshot(project.id);
+    assert.equal(snap.runs[0].state,'PAUSED');
+    assert.equal(snap.events.some(e=>e.kind==='AUTO_RESUMED'),false);
+    assert.equal(calls,1);
+    await workflow.resume(project.id,id);
+    const done=await waitForRunState(workflow,project.id,id,['COMPLETED','PAUSED','FAILED']);
+    assert.equal(done.run.state,'COMPLETED');
+    assert.equal(calls,2);
+  } finally {studio.close();}
+});
+
 test('原生 CLI 进程收到 AbortSignal 后立即中止', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'ai-studio-cli-abort-'));
   const readyFile = join(dir, 'running.txt');
@@ -11951,6 +12148,14 @@ test('平台直通空交付最多提醒两次，没有写入证据时不送审',
   const noop = '已核实 math.js 已经返回 a + b，无需修改。';
   const englishTask = 'Fix math.js so its exported function adds a and b. Change math.js only.';
   const scenarios = [
+    { name: '明确要求贴文件全文', task: englishTask + ' In your final reply include the complete final contents of math.js as plain text.', replies: [write, newFile], reminders: 0, changed: true, blocked: false, afterWrite: 1 },
+    { name: '原始交付要求', task: englishTask + ' Return the changed file and actual test result.', replies: [write, newFile], reminders: 0, changed: true, blocked: false, afterWrite: 1 },
+    { name: '中文要求正文', task: '改 math.js 为加法，完成后贴出完整代码。', replies: [write, newFile], reminders: 0, changed: true, blocked: false, afterWrite: 1 },
+    { name: '写入后再测试时仍有正文', task: englishTask + ' Run node --test math.test.js. In your final reply include the complete final contents of math.js.', replies: [write, '<<<STUDIO_CMD command="node --test math.test.js">>>', newFile], reminders: 0, changed: true, blocked: false, afterWrite: 2 },
+    { name: '明确不要正文不再问', task: '改 math.js 为加法，不要贴出完整代码。', replies: [write], reminders: 0, changed: true, blocked: false, afterWrite: 0 },
+    { name: '普通改动无须再问', task: englishTask, replies: [write], reminders: 0, changed: true, blocked: false, afterWrite: 0 },
+    { name: '已随文件交付正文', task: '改 math.js 为加法，完成后贴出完整代码。', replies: [write + '\n' + newFile], reminders: 0, changed: true, blocked: false, afterWrite: 0 },
+    { name: '再次只写不重复催促', task: '改 math.js 为加法，完成后贴出完整代码。', replies: [write, write], reminders: 0, changed: true, blocked: false, afterWrite: 1 },
     { name: '误判只读后写入', task: '把 math.js 改成加法', replies: [surrender, write], reminders: 1, changed: true, blocked: false },
     { name: '换成加法但持续放弃', task: '请把 math.js 里的减法换成加法', replies: [surrender, surrender, surrender], reminders: 1, changed: false, blocked: true },
     { name: '假称成功后写入', task: englishTask, replies: [falseSuccess, write], reminders: 1, changed: true, blocked: false },
@@ -12008,6 +12213,17 @@ test('平台直通空交付最多提醒两次，没有写入证据时不送审',
       assert.equal(snap.events.filter(e => e.kind === 'PLATFORM_WRITE_REMINDER').length, scenario.reminders, scenario.name);
       assert.equal(snap.events.filter(e => e.kind === 'PLATFORM_WRITE_RETRY').length, scenario.blocked ? scenario.reminders : 0, scenario.name);
       assert.equal(directCalls.filter(prompt => prompt.includes('[平台写入提醒]')).length, scenario.reminders, scenario.name);
+      if ('afterWrite' in scenario) {
+        assert.equal(generalPrompts.length, 1 + scenario.afterWrite, scenario.name);
+        if (scenario.afterWrite) assert.match(generalPrompts[1], /APPLIED: MODIFY math\.js/);
+        for (const followup of generalPrompts.slice(1)) {
+          const receipt = followup.split('[本次写入后的文件内容]').at(-1);
+          assert.ok(receipt !== followup && receipt?.includes(newFile.trim()), scenario.name + ' 未传回写入后的文件内容');
+        }
+        if (scenario.replies.at(-1)?.includes(newFile) && scenario.replies.at(-1) !== write) {
+          assert.ok(snap.events.some(e => e.kind === 'SUBMIT' && e.text.includes(newFile.trim())), scenario.name);
+        }
+      }
       const written = readFileSync(join(workDir, 'math.js'), 'utf8');
       assert.equal(written, scenario.changed ? newFile.trimEnd() : initial, scenario.name);
       if (scenario.blocked) {

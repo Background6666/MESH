@@ -1,5 +1,5 @@
 import { chooseDiscussionMember, importFromFile, inspectAccount, showSessionHub } from './session-hub.js';
-import { showDiagnostics, showClaudeRuntimeCheck } from './diagnostic-report.js';
+import { createFaultReports, showDiagnostics, showClaudeRuntimeCheck } from './diagnostic-report.js';
 import {
   ADD_ACCOUNT_PRESETS,
   AGENT_CATALOG,
@@ -90,7 +90,7 @@ function fallbackCopyText(val) {
     ta.style.position = 'fixed';
     ta.style.opacity = '0';
     ta.style.pointerEvents = 'none';
-    document.body.appendChild(ta);
+    (document.querySelector('.fault-report-dialog[open]') || document.body).appendChild(ta);
     ta.select();
     const ok = document.execCommand('copy');
     ta.remove();
@@ -322,7 +322,9 @@ let toastTimer = null;
 const adapter = createStudioAdapter(() => {
   checkDeadlineAlarms();
   if (!document.activeElement?.matches('input,textarea,select') && !ui.drag && !ui.budgetDragging) render();
+  else refreshModelSignals();
 });
+const faultReports = createFaultReports(adapter.faultReports, copyTextToClipboard);
 const modeSuffix = () => (adapter.demo ? t('app.demoSuffix') : '');
 const brandIcon = id => PROVIDER_SVGS[id] || (id?.endsWith('-api') ? PROVIDER_SVGS.api : PROVIDER_SVGS.mock || '');
 const joinMeta = (...parts) => parts.map(p => String(p || '').trim()).filter(Boolean).join(' · ');
@@ -947,6 +949,22 @@ function deadlineRunningText(time, targetMs) {
 }
 
 function updateDeadlineCountdowns() {
+  // Expire live badges even when the snapshot feed or the browser connection stalls.
+  for (const el of document.querySelectorAll('time.model-age')) {
+    const at = Date.parse(el.dateTime);
+    el.textContent = modelAge(at);
+    const box = el.closest('.model-progress');
+    const out = Date.parse(box.querySelector('time.model-out')?.dateTime);
+    const reasoning = Date.parse(box.querySelector('time.model-reasoning')?.dateTime);
+    const client = Date.parse(box.querySelector('time.model-client')?.dateTime);
+    const next = reasoning > (out || 0) && Date.now() - reasoning < 15000 ? 'reasoning'
+      : Date.now() - out < 15000 ? 'generating' : Date.now() - at >= 180000 ? 'quiet'
+      : Date.now() - client < 15000 ? 'client' : 'waiting';
+    if (box.classList.contains(next)) continue;
+    box.className = 'model-progress ' + next;
+    box.querySelector('b').textContent = t('progress.' + next);
+    box.querySelector('p').textContent = progressHint(next, Number.isFinite(out));
+  }
   for (const el of document.querySelectorAll('[data-deadline-countdown]')) {
     const targetMs = Number(el.dataset.deadlineCountdown);
     if (!Number.isFinite(targetMs)) continue;
@@ -1938,6 +1956,10 @@ function renderToolsRail() {
 
 let gmailUnread = 0;
 
+function faultReportsButton() {
+  return faultReports ? `<button type="button" class="btn sm" data-fault-reports="1" aria-haspopup="dialog">${getLocale() === 'en' ? 'Fault reports' : '故障报告'}</button>` : '';
+}
+
 function renderHomeView() {
   const st = adapter.getState();
   const showUnread = st.settings.showUnreadBadges;
@@ -1952,6 +1974,7 @@ function renderHomeView() {
         <button type="button" class="btn sm mobile-menu-btn" data-toggle-mobile-nav="1">${esc(t('home.mobileMenu'))}</button>
         ${navBackBtnHtml()}
         ${localDirectorButton()}
+        ${faultReportsButton()}
         ${!ui.toolsOpen && window.innerWidth <= 860 ? `<button type="button" class="btn sm ghost" style="margin-left:auto" data-toggle-tools="1">${esc(t('home.toolsBtn'))}</button>` : ''}
       </div>
       <div class="home-inner">
@@ -3605,6 +3628,77 @@ function renderVersionedDeliverables(projectId, run) {
   </section>`;
 }
 
+function modelAge(ms) {
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  return sec < 60 ? t('progress.ago', { n: sec }) : t('progress.mins', { n: Math.floor(sec / 60), s: sec % 60 });
+}
+
+function progressHint(status, output) {
+  if (status === 'client') return t('progress.clientHint');
+  if (status === 'reasoning') return t('progress.thinking');
+  if (status === 'quiet') return t('progress.idle');
+  if (status === 'generating') return t('progress.recent');
+  return t(output ? 'progress.pause' : 'progress.unknown');
+}
+
+// Refresh only the counters when the user is writing a draft.
+function refreshModelSignals() {
+  if (ui.view !== 'project' || !ui.projectId) return;
+  const proj = adapter.getProject(ui.projectId);
+  if (!proj) return;
+  for (const node of document.querySelectorAll('.model-signals')) {
+    const run = proj.runs.find(r => r.id === node.dataset.runId);
+    if (!run) continue;
+    const member = node.closest('[data-supervisor-member]')?.dataset.supervisorMember;
+    const open = node.querySelector('details')?.open;
+    node.innerHTML = renderModelProgress(proj, run, member);
+    if (open && node.querySelector('details')) node.querySelector('details').open = true;
+  }
+}
+
+function modelSignals(proj, run, memberId) {
+  const hint = !memberId && run.status === 'running' ? '<p class="deliverable-hint-text">' + esc(t('progress.busy')) + '</p>' : '';
+  return `<div class="model-signals" data-run-id="${esc(run.id)}">${renderModelProgress(proj, run, memberId) || hint}</div>`;
+}
+
+function renderModelProgress(proj, run, memberId) {
+  const rows = (run?.modelProgress || []).filter(x => !memberId || x.memberId === memberId);
+  if (!rows.length) return '';
+  const isLive = r => ['generating', 'waiting', 'quiet', 'reasoning', 'client'].includes(r.status);
+  const show = row => {
+    const name = proj.members?.find(m => m.id === row.memberId)?.displayName || row.provider;
+    const prior = rows.find(r => r.callId === row.callId && r.attempt === row.attempt - 1);
+    const facts = [t('progress.attempt', { n: row.attempt })];
+    if (row.answerChars != null) facts.push(t('progress.chars', { n: row.answerChars.toLocaleString(getIntlLocale()) }));
+    if (row.outputTokens != null) facts.push(t('progress.tokens', { n: row.outputTokens.toLocaleString(getIntlLocale()) }));
+    if (row.answerChars == null && row.outputTokens == null) facts.push(t('progress.noUpdates'));
+    const at = row.lastActivityAt ?? row.startedAt;
+    if (row.lastClientAt) facts.push(t('progress.writeAt', { time:formatClock(row.lastClientAt) }));
+    if (at !== row.lastClientAt) facts.push(t(row.lastActivityAt == null ? 'progress.start' : 'progress.signal', { time: formatClock(at) }));
+    if (row.finishedAt) facts.push(t('progress.finishedAt', { time: formatClock(row.finishedAt) }));
+    const deadlineStop = row.errorCode === 'RUN_STOPPED' && (run.deadlineAlarm || run.pauseKind === 'DEADLINE')
+      && row.finishedAt >= Date.parse(run.deadlineAt || run.deadlineAlarm?.deadlineAt);
+    if (row.errorCode) facts.push(deadlineStop ? t('progress.deadlineStop') : row.errorCode);
+    if (prior?.errorCode) facts.push(t('progress.retry', { code: prior.errorCode }));
+    const tip = row.errorCode === 'MODEL_CREDITS_REQUIRED' ? t('progress.credit')
+      : isLive(row) ? progressHint(row.status, row.lastOutputAt) : '';
+    return `<div class="model-progress ${esc(row.status)}">
+      <div class="model-facts"><b>${esc(t('progress.' + row.status))}</b><strong>${esc(name)}</strong>
+        ${facts.map(f => '<span>' + esc(f) + '</span>').join('')}
+        ${isLive(row) ? `<time class="model-age" datetime="${new Date(at).toISOString()}">${esc(modelAge(at))}</time>
+        ${row.lastClientAt ? `<time class="model-client" hidden datetime="${new Date(row.lastClientAt).toISOString()}"></time>` : ''}
+        ${row.lastReasoningAt ? `<time class="model-reasoning" hidden datetime="${new Date(row.lastReasoningAt).toISOString()}"></time>` : ''}
+        ${row.lastOutputAt ? `<time class="model-out" hidden datetime="${new Date(row.lastOutputAt).toISOString()}"></time>` : ''}` : ''}
+      </div>${tip ? '<p>' + esc(tip) + '</p>' : ''}
+    </div>`;
+  };
+  const live = rows.filter(isLive);
+  const history = rows.filter(row => !isLive(row));
+  const failure = !live.length && ['failed','stopped'].includes(history[0]?.status) ? show(history.shift()) : '';
+  return live.map(show).join('') + failure + (history.length
+    ? `<details class="model-history" ${foldAttrs('calls-' + run.id + '-' + (memberId || 'all'))}><summary>${esc(t('progress.diag'))} (${history.length})</summary>${history.map(show).join('')}</details>` : '');
+}
+
 function renderOutputTab(proj, activeRun) {
   const issue = ui.issueOverride?.runId === activeRun?.id ? ui.issueOverride?.issue : getRunIssue(proj, activeRun);
   const worktreeHtml = renderRunWorktree(proj, activeRun);
@@ -3638,7 +3732,7 @@ function renderOutputTab(proj, activeRun) {
         <header class="deliverable-head">
           <div class="deliverable-title-area">
             <div class="deliverable-badges">
-              ${statusPillHtml('running', '正在生成交付成果' + modeSuffix())}
+              ${statusPillHtml('running', t('progress.working') + modeSuffix())}
               <span class="field-hint">第 ${activeRun.round} 轮 · ${esc(activeRun.elapsedLabel)}</span>
               ${formatDeadlineBadge(activeRun)}
             </div>
@@ -3647,7 +3741,7 @@ function renderOutputTab(proj, activeRun) {
           <button type="button" class="btn sm" data-switch-tab="mindmap">去导图看谁在接手 →</button>
         </header>
         <div class="deliverable-body">
-          <p class="deliverable-hint-text">正在从已保存检查点推进任务，完成后会自动弹出通知并生成交付卡。</p>
+          ${modelSignals(proj, activeRun)}
           ${renderRunPromptBlock(activeRun, ui.collapsedRunPrompts)}
           ${versionsHtml}
         </div>
@@ -3657,10 +3751,12 @@ function renderOutputTab(proj, activeRun) {
     const d = activeRun.deliverable;
     const isUnreviewed = activeRun.reviewStatus === 'unreviewed';
     const isAwaitingApproval = Boolean(activeRun.awaitingPlanApproval || activeRun.awaitingStaffingApproval);
-    const isFailed = !isAwaitingApproval && (activeRun.status === 'paused' || activeRun.status === 'error');
+    const isStopped = activeRun.status === 'stopped';
+    const isFailed = !isAwaitingApproval && (isStopped || activeRun.status === 'paused' || activeRun.status === 'error');
     const toneCls = isAwaitingApproval ? 'tone-approval' : isFailed ? 'tone-error' : 'tone-success';
     const reviewPill = isAwaitingApproval
       ? `<span class="status-pill waiting"><span>⏳</span><span>${activeRun.awaitingPlanApproval ? '等待确认执行方案' : '等待确认增员申请'}</span></span>`
+      : isStopped ? statusPillHtml('stopped', activeRun.pauseKind === 'DEADLINE' ? '已到截止时间' : '已停止')
       : isFailed
         ? statusPillHtml(activeRun.status, activeRun.reviewStatus === 'rejected' ? '审查要求返工' : activeRun.status === 'paused' ? '项目已暂停 · 待处理' : '运行失败')
         : isUnreviewed
@@ -3692,9 +3788,10 @@ function renderOutputTab(proj, activeRun) {
           </div>
         </header>
         <div class="deliverable-body">
+          ${modelSignals(proj, activeRun)}
           ${hasDeliverableBody
             ? `<div class="md-body">${renderMarkdown(d.markdown)}</div>`
-            : `<p class="deliverable-hint-text">${isAwaitingApproval ? '方案已拟定并在上方展示，确认无误后点击「✓ 批准并开工」即可正式开始执行。' : activeRun.status === 'stopped' ? '本轮已由用户停止，尚未生成最终交付正文。' : '本轮尚未生成最终交付正文。'}</p>`}
+            : `<p class="deliverable-hint-text">${isAwaitingApproval ? '方案已拟定并在上方展示，确认无误后点击「✓ 批准并开工」即可正式开始执行。' : activeRun.status === 'stopped' ? (activeRun.pauseKind === 'DEADLINE' ? esc(t('progress.deadlineStop')) : '本轮已停止，尚未生成最终交付正文。') : '本轮尚未生成最终交付正文。'}</p>`}
           ${renderRunPromptBlock(activeRun, ui.collapsedRunPrompts)}
           ${(d?.files || []).length ? `
             <div class="deliverable-files">
@@ -3713,7 +3810,7 @@ function renderOutputTab(proj, activeRun) {
     <div class="deadline-alarm-banner" role="status">
       <div class="deadline-alarm-copy">
         <strong>⏰ 截止时间已到</strong>
-        <span>${esc(activeRun.deadlineAlarm?.message || '已到达本轮设定的截止时间，系统已安全暂停并保存可恢复检查点。')}</span>
+        <span>${esc(activeRun.status === 'stopped' ? t('progress.deadlineStop') : activeRun.deadlineAlarm?.message || '已到达本轮设定的截止时间，系统已安全暂停并保存可恢复检查点。')}</span>
       </div>
       ${!adapter.demo && activeRun.status === 'paused' ? `
         <div class="deadline-alarm-actions">
@@ -4669,6 +4766,7 @@ function renderSupervisionTab(proj, run) {
             type="button" data-supervisor-action="${action}" ${error || state.sending ? 'disabled' : ''}>${esc(t('supervision.' + action))}</button>`).join('')}
         </div>
       </div>
+      ${modelSignals(proj, run, m.id)}
       ${m.recent?.length ? `<details ${foldAttrs('supervision-' + run.id + '-' + m.id)}>
         <summary>${esc(t('supervision.events'))} · ${esc(m.recent.length)}</summary>
         <ol>${m.recent.map(e => `<li><time title="${esc(e.at)}">${esc(formatClock(e.at))}</time><code>${esc(e.kind)}</code><span>${esc(e.text)}</span></li>`).join('')}</ol>
@@ -4832,6 +4930,7 @@ function renderProjectView() {
             ${localDirectorButton()}
             ${adapter.demo?'':`<button class="btn sm" type="button" data-session-hub="${esc(proj.id)}">${getLocale()==='en'?'Sessions & memory':'会话与记忆'}</button>`}
             ${adapter.demo ? '' : `<button class="btn sm" type="button" data-diagnostics="${esc(proj.id)}" aria-haspopup="dialog">${getLocale() === 'en' ? 'Export diagnostic logs' : '导出诊断日志'}</button>`}
+            ${faultReportsButton()}
             <button type="button" class="btn sm ghost top-ws-btn" data-open-workspace-modal="${esc(proj.id)}" title="${esc(proj.workspaceDir ? t('topbar.workspaceCurrentTip', { dir: proj.workspaceDir }) : t('topbar.workspaceBindTip'))}">📁 ${proj.workspaceDir ? esc(shortFolderName(proj.workspaceDir)) : esc(t('topbar.workspaceBind'))}</button>
             <button type="button" class="btn sm ghost project-config-trigger ${ui.popover?.kind === 'project_config' && ui.popover.projectId === proj.id ? 'active' : ''}" data-open-project-config="${esc(proj.id)}" aria-haspopup="menu" aria-expanded="${ui.popover?.kind === 'project_config' && ui.popover.projectId === proj.id ? 'true' : 'false'}" title="${getLocale() === 'en' ? 'Project settings: Auto-staffing, Rules, Schedules & Cross-project' : '项目配置：自动增员、项目规则、定时任务与跨项目协作'}">
               <span>⚙ ${getLocale() === 'en' ? 'Project' : '项目配置'}</span>
@@ -8232,6 +8331,7 @@ function switchAppLanguage(nextLang) {
   } : null;
 
   setLocale(nextLang);
+  faultReports?.localizeNotice();
   render();
   if (profileDraft && $('#dialog')?.open) {
     openProfileModal(profileDraft);
@@ -8947,6 +9047,7 @@ async function handleClick(event) {
 
   if (btn.dataset.readiness) return inspectAccount(adapter,btn.dataset.readiness);
   if (btn.dataset.claudeRuntimeCheck) return showClaudeRuntimeCheck(adapter);
+  if (btn.dataset.faultReports) return faultReports?.show();
   if (btn.dataset.diagnostics) {
     const project = adapter.getProject(btn.dataset.diagnostics);
     if (project) return showDiagnostics(adapter, project);
@@ -12223,6 +12324,9 @@ function projectHasPaygAccount(proj) {
 function latestRunActivityMs(run) {
   let latest = Date.parse(run?.startedAt || '');
   if (!Number.isFinite(latest)) latest = 0;
+  for (const row of run?.modelProgress || []) {
+    latest = Math.max(latest, row.finishedAt ?? row.lastActivityAt ?? row.startedAt ?? 0);
+  }
   for (const logs of Object.values(run?.memberLogs || {})) {
     if (!Array.isArray(logs)) continue;
     for (const entry of logs) {
@@ -12600,6 +12704,7 @@ function startDesktopBlockerStream() {
 }
 
 render();
+void faultReports?.checkStartup();
 if (!adapter.demo && updateState.watchedId) void refreshSelfUpdate();
 void adapter.init().then(async () => {
   markAttentionSeeded();

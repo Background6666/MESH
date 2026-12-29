@@ -135,3 +135,14 @@ test('a negative statement or an earlier task failing a test is not a false succ
   db.prepare("UPDATE studio_tasks SET summary='测试全部通过',created_at=? WHERE id=?").run(ago(21),id);
   assert.deepEqual(evidence().members[a].flags,[]);
 });
+
+test('fresh model output clears the no-progress flag for the corresponding member only',t=>{
+  const {studio,pid,a,b,task,evidence}=fixture(t);
+  task(a); task(b);
+  t.mock.method(Date,'now',()=>now-500);
+  const progress=studio.progress.start(pid,'run','live',a,'codex',1);
+  progress.report({kind:'answer',chars:1});
+  assert.equal(evidence().members[a].flags.some(s=>/无新进展/.test(s)),false);
+  assert.equal(evidence().members[b].flags.some(s=>/无新进展/.test(s)),true);
+  progress.finish('RUN_STOPPED');
+});

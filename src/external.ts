@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { agyWriteObserver } from './agy-activity.ts';
 import { createReadStream } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -286,7 +287,7 @@ function parseResetHint(output: string): { resetAt: string | null; retryAfterMs:
   return { resetAt: null, retryAfterMs: null };
 }
 
-export function classifyCliFailure(output: string, provider?: ExternalProvider) {
+export function classifyCliFailure(output: string, provider?: ExternalProvider, includeDetail = true) {
   if (provider === 'grok-build') {
     // Prefer terminal result fields to intermediate model messages.
     try {
@@ -301,7 +302,7 @@ export function classifyCliFailure(output: string, provider?: ExternalProvider) 
       return new StudioError('MODEL_CLI', 'Grok Build 达到本次调用轮次上限，尚未完成交付。请拆分任务或从检查点续跑。', {provider, detail:'max turns reached'});
     }
   }
-  const detail = sanitizeDiagnostic(output);
+  const detail = includeDetail ? sanitizeDiagnostic(output) : '';
   // The CLI may wrap a per-model credits requirement in a 429. Retrying, switching
   // accounts or marking the entire subscription as exhausted would be misleading.
   if (provider === 'claude-code' && /\brequires? (?:additional )?usage credits\b/i.test(output)) {
@@ -374,7 +375,14 @@ function cliLaunch(executable: string, args: string[]) {
   };
 }
 
-export function runCli(client: CliId, executable: string, args: string[], cwd: string, timeout: number, input = '', codexHome?: string, signal?: AbortSignal, output?: { stdout?: (chunk: string) => void; stderr?: (chunk: string) => void }) {
+type CliOutput = {
+  stdout?: (chunk: string) => void;
+  stderr?: (chunk: string) => void;
+  deadlineMs?: number;
+  progress?: ReturnType<typeof cliProgress>;
+};
+
+export function runCli(client: CliId, executable: string, args: string[], cwd: string, timeout: number, input = '', codexHome?: string, signal?: AbortSignal, output?: CliOutput) {
   return new Promise<string>((resolve, reject) => {
     if (signal?.aborted) return reject(new StudioError('RUN_STOPPED', '已停止当前运行。'));
     const launch = cliLaunch(executable, args);
@@ -384,9 +392,18 @@ export function runCli(client: CliId, executable: string, args: string[], cwd: s
     });
     let stdout = '';
     let stderr = '';
+    const progress = output?.progress;
+    let stdoutSize = 0, frameSize = 0;
+    // Verbose Claude emits many JSON frames per answer. Keep the original
+    // bound on individual records, and cap the discarded envelope separately.
+    const verbose = progress?.verbose === true;
     let settled = false;
     const idleTimeout = timeout >= 300_000 ? Math.min(timeout, 480_000) : timeout;
     const hardCapTimeout = timeout >= 300_000 ? Math.max(timeout, 25 * 60_000) : Math.max(timeout, timeout * 2);
+    // A timed one-shot may be quiet until its final answer. Let the workflow abort it
+    // at the absolute deadline, still bounded by the independent process hard cap.
+    const remaining = (output?.deadlineMs ?? 0) - Date.now();
+    const timedReply = !!signal && timeout >= 300_000 && remaining > 0 && remaining <= hardCapTimeout;
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
     const finish = (err: Error | null, out?: string) => {
       if (settled) return;
@@ -401,7 +418,7 @@ export function runCli(client: CliId, executable: string, args: string[], cwd: s
     const onAbort = () => { killProcessTree(child); };
     signal?.addEventListener('abort', onAbort, { once: true });
     const resetIdleTimer = () => {
-      if (settled) return;
+      if (settled || timedReply) return;
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
         killProcessTree(child);
@@ -413,9 +430,10 @@ export function runCli(client: CliId, executable: string, args: string[], cwd: s
       finish(new StudioError('MODEL_TIMEOUT', '外部工具请求超时。'));
     }, hardCapTimeout);
     resetIdleTimer();
-    const append = (value: string, chunk: string) => {
+    const append = (value: string, chunk: string, size = value.length + chunk.length) => {
+      if (settled) return value;
       resetIdleTimer();
-      if (value.length + chunk.length > maxCliBytes) {
+      if (size > maxCliBytes) {
         killProcessTree(child);
         finish(new StudioError('MODEL_RESPONSE', '外部工具输出超过上限。'));
         return value;
@@ -423,8 +441,23 @@ export function runCli(client: CliId, executable: string, args: string[], cwd: s
       return value + chunk;
     };
     child.stdout.setEncoding('utf8').on('data', chunk => {
-      stdout = append(stdout, chunk);
-      if (!settled && !signal?.aborted) output?.stdout?.(chunk);
+      // Do not buffer Claude's verbose transcript or a second copy of the AGY stream.
+      stdoutSize += chunk.length;
+      if (verbose) {
+        for (const line of chunk.split(/(?<=\n)/)) {
+          frameSize += line.length;
+          if (frameSize > maxCliBytes || stdoutSize > 16 * maxCliBytes) {
+            if (!settled) killProcessTree(child);
+            return finish(new StudioError('MODEL_OUTPUT_LIMIT', 'Claude 流式响应超过上限，已停止，不自动重发。'));
+          }
+          if (line.endsWith('\n')) frameSize = 0;
+        }
+      }
+      stdout = append(stdout, progress?.discardTranscript ? '' : chunk, verbose ? frameSize : stdoutSize);
+      if (!settled && !signal?.aborted) {
+        progress?.push(chunk);
+        output?.stdout?.(chunk);
+      }
     });
     child.stderr.setEncoding('utf8').on('data', chunk => {
       stderr = append(stderr, chunk);
@@ -433,7 +466,20 @@ export function runCli(client: CliId, executable: string, args: string[], cwd: s
     child.stdin.on('error',() => {});
     child.once('error',() => finish(new StudioError('MODEL_OFFLINE', '无法启动官方客户端。')));
     child.once('close',code => {
+      if (settled) return;
       if (signal?.aborted) return finish(new StudioError('RUN_STOPPED', '已停止当前运行。'));
+      if (progress) {
+        try {
+          progress.flush();
+          if (signal?.aborted) return finish(new StudioError('RUN_STOPPED', '已停止当前运行。'));
+          if (code !== 0) return finish(progress.failure(stderr));
+          const result = progress.result(stdout);
+          if (signal?.aborted) return finish(new StudioError('RUN_STOPPED', '已停止当前运行。'));
+          return finish(null, result);
+        } catch (err) {
+          return finish(err instanceof StudioError ? err : new StudioError('MODEL_RESPONSE', '外部工具未返回有效的结构化数据。'));
+        }
+      }
       if (code === 0) finish(null, args[0] === 'login' ? stdout+'\n'+stderr : stdout);
       else finish(cliFailure(stdout + '\n' + stderr, client));
     });
@@ -526,10 +572,16 @@ export function claudeIsolationArgs(useUserConfig: boolean): string[] {
     ];
 }
 
+function claudeOutputArgs(stream = false) {
+  return stream
+    ? ['-p', '--output-format', 'stream-json', '--include-partial-messages', '--verbose']
+    : ['-p', '--output-format', 'json'];
+}
+
 export function claudePrintArgs(tools: { args: string[]; useUserConfig: boolean }, system: string,
-  options: { persist?: boolean; effort?: string | null; model?: string } = {}): string[] {
+  options: { persist?: boolean; effort?: string | null; model?: string; stream?: boolean } = {}): string[] {
   return [
-    '-p','--output-format','json',...(options.persist ? [] : ['--no-session-persistence']),...tools.args,
+    ...claudeOutputArgs(options.stream),...(options.persist ? [] : ['--no-session-persistence']),...tools.args,
     ...claudeIsolationArgs(tools.useUserConfig),
     '--system-prompt',system,
     ...(options.effort ? ['--effort',options.effort] : []),
@@ -717,6 +769,13 @@ const fileReplySchema = {
   type: 'object', additionalProperties: false, required: ['mesh_response'],
   properties: { mesh_response: { type: 'string', description: 'Exact MESH plain text reply. For an operation put the complete authorized STUDIO block here, then stop and wait for its receipt.' } },
 };
+
+function codexFileAnswer(text: string) {
+  let reply: Json = {};
+  try { reply = asObject(JSON.parse(text)); } catch { return ''; }
+  return typeof reply.mesh_response === 'string' && Object.keys(reply).length === 1 ? reply.mesh_response : '';
+}
+
 function parseCodex(output: string, fileReply = false): ModelResponse {
   let answer = '';
   let usage: Json = {};
@@ -736,12 +795,10 @@ function parseCodex(output: string, fileReply = false): ModelResponse {
   }
   if (!completed || !answer.trim()) throw new StudioError('MODEL_RESPONSE', 'Codex 没有返回完整答复。');
   if (fileReply) {
-    let reply: Json = {};
-    try { reply = asObject(JSON.parse(answer)); } catch { /* reject invalid replies below */ }
-    if (typeof reply.mesh_response !== 'string' || !reply.mesh_response.trim() || Object.keys(reply).length !== 1) {
+    answer = codexFileAnswer(answer);
+    if (!answer.trim()) {
       throw new StudioError('MODEL_RESPONSE', 'Codex 最终答复未满足文件协议，未执行任何草稿。');
     }
-    answer = reply.mesh_response;
   }
   return {
     answer,
@@ -1734,30 +1791,229 @@ export async function openCodexAccountLogin(codexHome: string, authorized?: () =
   });
 }
 
-export function createAgyStreamParser() {
+function cliLines(consume: (event: Json) => void) {
   let pending = '';
+  function line(text: string) {
+    let event: Json;
+    try { event = asObject(JSON.parse(text)); } catch { return; }
+    consume(event);
+  }
+  return {
+    push(chunk: string) {
+      let start = 0;
+      for (let end = chunk.indexOf('\n'); end >= 0; end = chunk.indexOf('\n', start)) {
+        line(pending + chunk.slice(start, end));
+        pending = '';
+        start = end + 1;
+      }
+      pending += chunk.slice(start);
+    },
+    flush() {
+      if (pending.trim()) line(pending);
+      pending = '';
+    },
+  };
+}
+
+type ProgressCallback = NonNullable<ModelExecution['onProgress']>;
+
+// One observer per invocation. Deltas and snapshots are two views of the same
+// answer. Never add a full assistant message or terminal receipt to the deltas.
+function cliProgress(provider: Exclude<CliId, 'grok-build'>, notify: ProgressCallback,
+  options: { fileReply?: boolean; claudeStream?: boolean; files?:ReturnType<typeof agyWriteObserver> } = {}) {
+  let chars = 0, deltaChars = 0, tokens = 0;
+  let failure: StudioError | undefined;
+  let terminal: Json | undefined;
+  let sessionId = '';
+  let invalid: StudioError | undefined;
+  const seen = new Set<string>();
+  const blocks = new Map<number, 'text' | 'thinking' | 'other'>();
+  const emit: ProgressCallback = event => {
+    try { Promise.resolve(notify(event)).catch(() => {}); } catch { /* Progress cannot interrupt a request. */ }
+  };
+  function answer(size: number) {
+    if (size <= chars) return;
+    chars = size;
+    emit({ kind:'answer', chars });
+  }
+  function delta(text: unknown) {
+    if (typeof text !== 'string' || !text) return;
+    deltaChars += Array.from(text).length;
+    if (text.trim()) answer(deltaChars);
+  }
+  function usage(value: unknown) {
+    const total = count(asObject(value).output_tokens);
+    if (total === null || total <= tokens) return;
+    tokens = total;
+    emit({ kind:'tokens', tokens });
+  }
+  function receipt(text: unknown, stats?: unknown) {
+    if (typeof text !== 'string' || !text.trim()) return;
+    answer(Array.from(text).length);
+    usage(stats);
+  }
+  function fail(...details: unknown[]) {
+    const text = details.flatMap(value => {
+      const error = asObject(value);
+      return [value, error.message, error.code, error.status];
+    }).filter(value => typeof value === 'string' || typeof value === 'number').join(' ');
+    if (failure?.code !== 'MODEL_CREDITS_REQUIRED') failure = classifyCliFailure(text, provider, false);
+  }
+  function codex(frame: Json) {
+    const item = asObject(frame.item);
+    if (frame.type === 'turn.failed') return fail(frame.error);
+    if (frame.type === 'turn.completed' && chars > 0) return usage(frame.usage);
+    if (frame.type !== 'item.started' && frame.type !== 'item.updated' && frame.type !== 'item.completed') return;
+    if (item.type === 'reasoning') return emit({ kind:'activity' });
+    if (item.type !== 'agent_message' || (item.role != null && item.role !== 'assistant')) return;
+    if (item.phase === 'commentary' || frame.type === 'item.started') return emit({ kind:'activity' });
+    if ((item.phase == null || item.phase === 'final_answer') && typeof item.text === 'string') {
+      receipt(options.fileReply ? codexFileAnswer(item.text) : item.text);
+    }
+  }
+  function antigravity(frame: Json) {
+    if (frame.event === 'result') {
+      const result = asObject(frame.result);
+      if (result.status === 'SUCCESS') receipt(result.response, result.usage);
+      else if (typeof result.status === 'string') fail(result.error);
+      return;
+    }
+    if (frame.event !== 'step_update') return;
+    const step = asObject(frame.step_update);
+    if (step.step_type != null && step.step_type !== 'agent_response') return;
+    if ((step.role != null && step.role !== 'assistant' && step.role !== 'model')
+        || step.tool_call != null || step.tool_result != null || step.tool_input != null) return;
+    if (typeof step.thinking_delta === 'string' && step.thinking_delta.trim()
+        && (step.type == null || step.type === 'thinking' || step.type === 'model_response')) {
+      return emit({ kind:'reasoning' });
+    }
+    if (step.type == null || step.type === 'text' || step.type === 'model_response') {
+      delta(step.text_delta);
+      if (chars > 0) usage(step.usage);
+    }
+  }
+  function claude(frame: Json) {
+    if (frame.parent_tool_use_id != null || frame.isReplay || frame.is_replay || frame.isSynthetic) return;
+    if (frame.type === 'error') return fail(frame.error, frame.message);
+    if (frame.type !== 'result' && frame.type !== 'assistant' && frame.type !== 'stream_event'
+        && !(frame.type === 'system' && frame.subtype === 'init')) return;
+    if (typeof frame.session_id === 'string' && frame.session_id.trim()) {
+      if (sessionId && sessionId !== frame.session_id.trim()) {
+        invalid = new StudioError('MODEL_SESSION_RESUME', 'Claude 的会话编号不一致，未接收答复。');
+      }
+      sessionId = frame.session_id.trim();
+    }
+    if (invalid) return;
+    if (frame.type === 'result') {
+      if (terminal) {
+        invalid = new StudioError('MODEL_RESPONSE', 'Claude 返回了多个最终结果。');
+      } else if (frame.is_error || frame.error || (frame.subtype != null && frame.subtype !== 'success')) {
+        fail(frame.result, frame.error, frame.subtype, ...list(frame.errors).slice(0, 8));
+      } else {
+        terminal = { result: frame.result, usage: frame.usage, session_id: frame.session_id };
+        if (!failure) receipt(frame.result, frame.usage);
+      }
+      return;
+    }
+    if (terminal || failure || frame.error || frame.is_error) return;
+    if (frame.type === 'assistant') {
+      const message = asObject(frame.message);
+      if (message.role !== 'assistant') return;
+      let size = 0;
+      for (const part of list(message.content)) {
+        const block = asObject(part);
+        if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) size += Array.from(block.text).length;
+      }
+      answer(size);
+      return;
+    }
+    if (frame.type !== 'stream_event') return;
+    const event = asObject(frame.event);
+    const index = count(event.index) ?? 0;
+    if (event.type === 'content_block_start') {
+      const block = asObject(event.content_block);
+      blocks.set(index, block.type === 'text' || block.type === 'thinking' ? block.type : 'other');
+      if (block.type === 'thinking' || block.type === 'text') emit({ kind:'activity' });
+    } else if (event.type === 'content_block_delta') {
+      const part = asObject(event.delta);
+      const block = blocks.get(index);
+      if (part.type === 'text_delta' && (!block || block === 'text')) delta(part.text);
+      if (part.type === 'thinking_delta' && (!block || block === 'thinking')
+          && typeof part.thinking === 'string' && part.thinking.trim()) emit({ kind:'reasoning' });
+    } else if (event.type === 'message_delta' && chars > 0) usage(event.usage);
+  }
+  function observe(frame: Json) {
+    if (frame.role != null && frame.role !== 'assistant' && frame.role !== 'model') return;
+    if ((frame.type === 'stream_event' || frame.event === 'step_update') && typeof frame.uuid === 'string' && frame.uuid.trim()) {
+      const id = createHash('sha256').update(frame.uuid.trim().toLowerCase()).digest('hex');
+      if (seen.has(id)) return;
+      seen.add(id);
+    }
+    if (provider === 'codex') codex(frame);
+    else if (provider === 'antigravity') antigravity(frame);
+    else claude(frame);
+  }
+  const agy = provider === 'antigravity' ? agyStreamParser(observe, options.files) : undefined;
+  const lines = agy ?? cliLines(observe);
+  return {
+    agy, verbose: !!options.claudeStream, discardTranscript: !!agy || !!options.claudeStream,
+    push: lines.push, flush: lines.flush,
+    failure(stderr:string) {
+      const last = classifyCliFailure(stderr, provider, false);
+      if (last.code === 'MODEL_CREDITS_REQUIRED') return last;
+      return failure && failure.code !== 'MODEL_CLI' ? failure : last;
+    },
+    result(stdout: string): string {
+      if (provider === 'antigravity') return stdout; // The AGY parser checks its own final receipt.
+      if (failure?.code === 'MODEL_CREDITS_REQUIRED') throw failure;
+      if (invalid) throw invalid;
+      if (failure) throw failure;
+      if (provider === 'codex') return stdout;
+      if (!options.claudeStream) {
+        terminal = parseJson(stdout);
+        if (terminal.type != null && terminal.type !== 'result') throw new StudioError('MODEL_RESPONSE', 'Claude 未返回最终结果。');
+        if (terminal.is_error || terminal.error || (terminal.subtype != null && terminal.subtype !== 'success')) {
+          throw classifyCliFailure(String(terminal.result ?? ''), provider, false);
+        }
+        receipt(terminal.result, terminal.usage);
+      }
+      if (!terminal) throw new StudioError('MODEL_RESPONSE', 'Claude 流结束，未收到最终结果。');
+      return JSON.stringify(terminal);
+    },
+  };
+}
+
+export function createAgyStreamParser() {
+  const { push, finish } = agyStreamParser();
+  return { push, finish };
+}
+
+function agyStreamParser(observe?: (event: Json) => void, files?: ReturnType<typeof agyWriteObserver>) {
   let conversationId = '';
   let conflicting = false;
   let result: Json | undefined;
 
-  function consume(line: string) {
-    let event: Json;
-    try { event = asObject(JSON.parse(line)); } catch { return; }
+  const lines = cliLines(event => {
+    const raw = event.event === 'step_update' ? asObject(event.step_update).conversation_id
+      : event.event === 'result' ? asObject(event.result).conversation_id : event.conversation_id;
+    const ref = typeof raw === 'string' ? raw.trim() : '';
+    if (result && (event.event === 'result' || event.event === 'init')) conflicting = true;
+    if (conversationId && ref && ref !== conversationId) conflicting = true;
+    if (conflicting) files?.close();
+    else files?.observe(event.event, ref || undefined);
+    if (!conflicting && !result) observe?.(event);
     if (event.event === 'init' && typeof event.conversation_id === 'string' && event.conversation_id.trim()) {
       if (conversationId && conversationId !== event.conversation_id.trim()) conflicting=true;
       conversationId = event.conversation_id.trim();
     }
     if (event.event === 'result' && typeof asObject(event.result).status === 'string') result = asObject(event.result);
-  }
+  });
 
   return {
-    push(chunk: string) {
-      const lines = (pending + chunk).split(/\r?\n/);
-      pending = lines.pop() ?? '';
-      for (const line of lines) consume(line);
-    },
+    ...lines,
+    initializedId:()=>conversationId,
     finish(): Json {
-      if (pending.trim()) consume(pending);
+      lines.flush();
       if (!result) throw new StudioError('MODEL_RESPONSE', 'Antigravity 流结束，未收到最终结果。');
       const finalId = typeof result.conversation_id==='string' ? result.conversation_id.trim() : '';
       if (conflicting || (conversationId && finalId && finalId!==conversationId)
@@ -1769,17 +2025,44 @@ export function createAgyStreamParser() {
   };
 }
 
-export async function runAgyPrompt(executable: string, args: string[], cwd: string, timeout: number, prompt: string, signal?: AbortSignal): Promise<Json> {
-  const stream = createAgyStreamParser();
+// Only the process that launched a fresh turn can authorize cleanup. Never trust
+// a final frame alone or let provider-supplied JSON claim a cleanup capability.
+const temporaryAgy = new WeakMap<Json,{id:string; ownsSession:(id:string)=>Promise<boolean>}>();
+function cleanupAgy(executable:string, response:Json) {
+  const info = temporaryAgy.get(response);
+  if (!info) return;
+  temporaryAgy.delete(response);
+  // A separate scratch directory lets the caller release its workspace and
+  // deliver the receipt without waiting for the cleanup subprocess to exit.
+  void scratch(async cwd=>{
+    if (!await info.ownsSession(info.id)) return;
+    await runCli('antigravity',executable,['conversations','clean','--yes',info.id],cwd,10000);
+  }).catch(()=>{ /* Preserve the session on uncertainty. */ });
+}
+
+export async function runAgyPrompt(executable: string, args: string[], cwd: string, timeout: number, prompt: string, signal?: AbortSignal, deadlineMs?: number, onProgress?: ProgressCallback): Promise<Json> {
+  const freshTurn = !args.some(a=>/^--(?:conversation|resume)(?:=|$)/.test(a));
+  const files = freshTurn
+    ? agyWriteObserver(onProgress ? ()=>{ Promise.resolve(onProgress({kind:'client_write'})).catch(()=>{}); } : undefined, signal)
+    : undefined;
+  const progress = onProgress && cliProgress('antigravity', onProgress, { files });
+  const stream = progress?.agy ?? agyStreamParser(undefined,files);
   const input = JSON.stringify({ event: 'user', message: { role: 'user', content: [{ type: 'text', text: prompt }] } }) + '\n';
   let stderr = '';
-  await runCli('antigravity', executable, [
-    ...args, '--input-format', 'stream-json', '--output-format', 'stream-json', '--print=',
-  ], cwd, timeout, input, undefined, signal, {
-    stdout: stream.push,
-    stderr: chunk => { stderr = (stderr + chunk).slice(-2400); },
-  });
-  return { ...stream.finish(), diagnostic: sanitizeDiagnostic(stderr) };
+  try {
+    await runCli('antigravity', executable, [
+      ...args, '--input-format', 'stream-json', '--output-format', 'stream-json', '--print=',
+    ], cwd, timeout, input, undefined, signal, {
+      deadlineMs, progress, stdout: progress ? undefined : stream.push,
+      stderr: progress ? undefined : chunk => { stderr = (stderr + chunk).slice(-2400); },
+    });
+    const response:Json = { ...stream.finish(), diagnostic: sanitizeDiagnostic(stderr) };
+    const id = stream.initializedId();
+    if (files && id && id === response.conversation_id) {
+      temporaryAgy.set(response,{id,ownsSession:files.ownsSession});
+    }
+    return response;
+  } finally { files?.close(); }
 }
 
 function agyWorkspaceArgs() {
@@ -1941,6 +2224,7 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
   if (execution?.signal?.aborted) throw new StudioError('RUN_STOPPED', '已停止当前运行。');
   const cliTimeout = Math.max(model.timeoutMs, execution?.toolMode === 'native_full' ? 720_000 : 300_000);
   const sig = execution?.signal;
+  const deadlineMs = execution?.cliDeadlineMs;
   const mode = execution?.toolMode ?? 'platform';
   const workDir = execution?.workDir || null;
   // On Windows, Codex `--sandbox workspace-write` inside an isolated CODEX_HOME rejects PowerShell/cmd
@@ -1948,6 +2232,9 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
   // for project-scoped Codex runs on Windows so AI Studio's workspace engine handles safe scoped writes & tests.
   const projectOnly = execution?.projectOnly === true;
   const effectiveCliMode = effectiveCliToolMode(provider, mode, projectOnly);
+  const onProgress: ProgressCallback | undefined = effectiveCliMode === 'platform' && execution?.onProgress
+    ? event => { if (!sig?.aborted) return execution.onProgress?.(event); }
+    : undefined;
   if (execution?.isolatedCodexAccount && (provider !== 'codex' || effectiveCliMode !== 'native_full' || !projectOnly || !workDir
       || execution.requireResume || execution.resumeSessionId)) {
     throw new StudioError('HARNESS_DENIED', 'Codex 项目隔离路由不可用，未启动宿主机客户端。');
@@ -2018,6 +2305,7 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
       if (!/logged in using ChatGPT/i.test(status)) throw new StudioError('MODEL_AUTH','请使用官方 Codex 的 ChatGPT 账号授权。');
       const winScopedHint = codexPlatformHint(mode, effectiveCliMode);
       const fileReply = effectiveCliMode === 'platform' && execution?.platformFileReply === true;
+      const progress = onProgress && cliProgress(provider, onProgress, { fileReply });
       const replyArgs: string[] = [];
       let platformSystem = codexPlatformInstructions(system);
       if (fileReply) {
@@ -2047,6 +2335,7 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
             user,
             execution?.codexHome,
             sig,
+            progress ? { deadlineMs, progress } : undefined,
           );
           const parsed = parseCodex(resumedOutput, fileReply);
           if (resumeRequired && parsed.sessionId !== resumeId) throw resumeFailure(new Error(parsed.sessionId?'返回了另一场对话，已阻止串话。':'未收到原会话编号。'));
@@ -2076,7 +2365,7 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
         ...instructionArgs, ...replyArgs,
         '--model',model.model,
         ...(effort ? ['-c', 'model_reasoning_effort=' + JSON.stringify(effort)] : []),'-',
-      ],cwd,cliTimeout,freshPrompt,execution?.codexHome,sig);
+      ],cwd,cliTimeout,freshPrompt,execution?.codexHome,sig,{deadlineMs, progress});
       const parsed = parseCodex(output, fileReply);
       return { ...parsed, sessionId: persist ? parsed.sessionId : null, sessionResumed: false, toolMode: effectiveCliMode };
     }
@@ -2131,15 +2420,14 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
         const freshPrompt = system + '\n' + mergeFallbackIntoUserEnvelope(user, execution?.resumeFallbackPrompt);
         const modelArgs = [...permissionArgs, '--model', model.model, ...(effort ? ['--effort', effort] : [])];
         let response = await runAgyPrompt(executable, modelArgs, cwd, cliTimeout, freshPrompt, sig);
+        const initialResponse = response;
         let convId = typeof response.conversation_id === 'string' ? response.conversation_id.trim() : '';
         if (projectOnly && response.status === 'SUCCESS' && !String(response.response ?? '').trim() && /^[a-f0-9-]{8,64}$/i.test(convId)) {
           const recovery = '请根据同一会话已经完成的操作继续当前任务。无需重做已成功的写入。若原生命令需要额外权限，请用 MESH 的 STUDIO_CMD 标签请求工作区执行。请给出实际进展。';
           response = await runAgyPrompt(executable, ['--resume', convId, ...modelArgs], cwd, cliTimeout, recovery, sig);
           if (typeof response.conversation_id === 'string' && /^[a-f0-9-]{8,64}$/i.test(response.conversation_id)) convId = response.conversation_id;
         }
-        if (!persist && /^[a-f0-9-]{8,64}$/i.test(convId)) {
-          await runCli(provider, executable, ['conversations', 'clean', '--yes', convId], cwd, 10000, '', undefined, sig).catch(() => {});
-        }
+        if (!persist && convId === initialResponse.conversation_id) cleanupAgy(executable,initialResponse);
         if (response.status !== 'SUCCESS') throw cliFailure(String(response.error || ''), 'antigravity');
         if (!String(response.response ?? '').trim() && response.diagnostic) {
           throw new StudioError('MODEL_RESPONSE', 'Antigravity 没有返回正文：' + response.diagnostic);
@@ -2165,17 +2453,15 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
         }),
         '--disable-slash-commands', '--sandbox', '--mode', 'plan',
         '--model', model.model, ...(effort ? ['--effort', effort] : []),
-      ], cwd, cliTimeout, system + '\n' + mergeFallbackIntoUserEnvelope(user, execution?.resumeFallbackPrompt), sig);
+      ], cwd, cliTimeout, system + '\n' + mergeFallbackIntoUserEnvelope(user, execution?.resumeFallbackPrompt), sig, deadlineMs, onProgress);
       const convId = typeof response.conversation_id === 'string' ? response.conversation_id.trim() : '';
       if (resumeRequired) {
-        if (response.status !== 'SUCCESS') throw cliFailure(String(response.error || ''), 'antigravity');
+        if (response.status !== 'SUCCESS') throw classifyCliFailure(String(response.error || ''), 'antigravity', !onProgress);
         if (!convId || convId !== execution?.resumeSessionId) throw resumeFailure(new Error(convId?'返回了另一场对话，已阻止串话。':'未收到原会话编号。'));
         return { ...parseAgyAnswer(response), sessionId: convId, sessionResumed: true, toolMode: 'platform' as const };
       }
-      if (/^[a-f0-9-]{8,64}$/i.test(convId)) {
-        await runCli(provider, executable, ['conversations', 'clean', '--yes', convId], cwd, 10000, '', undefined, sig).catch(() => {});
-      }
-      if (response.status !== 'SUCCESS') throw cliFailure(String(response.error || ''), 'antigravity');
+      cleanupAgy(executable,response);
+      if (response.status !== 'SUCCESS') throw classifyCliFailure(String(response.error || ''), 'antigravity', !onProgress);
       return parseAgyAnswer(response);
     }
     const isolationArgs = claudeIsolationArgs(tools.useUserConfig);
@@ -2183,15 +2469,28 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
     const resumeClaudeId = persistClaude && typeof execution?.resumeSessionId === 'string' && /^[a-z0-9_-]{8,96}$/i.test(execution.resumeSessionId.trim())
       ? execution.resumeSessionId.trim()
       : null;
+    if (resumeRequired && !resumeClaudeId) throw resumeFailure();
+    // Check capabilities without a prompt. Never retry a started turn in another format.
+    let stream = false;
+    if (onProgress) {
+      const help = await runCli(provider, executable, ['--help'], cwd, 10_000, '', undefined, sig)
+        .catch(error => {
+          if (sig?.aborted || (error instanceof StudioError && error.code === 'RUN_STOPPED')) throw error;
+          // Help is an optional capability probe. It does not submit the prompt.
+          return '';
+        });
+      stream = ['--output-format', 'stream-json', '--include-partial-messages', '--verbose'].every(flag => help.includes(flag));
+    }
+    const progress = onProgress && cliProgress(provider, onProgress, { claudeStream: stream });
     if (resumeClaudeId) {
       try {
         const resumedOut = await runCli(provider, executable, [
-          '-p', '--output-format', 'json', '--resume', resumeClaudeId, ...tools.args,
+          ...claudeOutputArgs(stream), '--resume', resumeClaudeId, ...tools.args,
           ...isolationArgs,
           ...(resumeRequired ? ['--system-prompt', system] : []),
           ...(effort ? ['--effort', effort] : []),
           ...(model.model === 'default' ? [] : ['--model', model.model]),
-        ], cwd, cliTimeout, user, undefined, sig);
+        ], cwd, cliTimeout, user, undefined, sig, progress ? { deadlineMs, progress } : undefined);
         const parsed = parseClaude(resumedOut);
         if (resumeRequired && parsed.sessionId !== resumeClaudeId) throw resumeFailure(new Error(parsed.sessionId?'返回了另一场对话，已阻止串话。':'未收到原会话编号。'));
         return { ...parsed, sessionId: parsed.sessionId ?? resumeClaudeId, sessionResumed: true };
@@ -2202,8 +2501,7 @@ async function askCli(provider: Exclude<CliId, 'grok-build'>, model: Model, syst
         if (resumeRequired) throw resumeFailure(resumeErr);
       }
     }
-    if (resumeRequired) throw resumeFailure();
-    const output = await runCli(provider,executable,claudePrintArgs(tools, system, { persist: persistClaude, effort, model: model.model }),cwd,cliTimeout,mergeFallbackIntoUserEnvelope(user, execution?.resumeFallbackPrompt),undefined,sig);
+    const output = await runCli(provider,executable,claudePrintArgs(tools, system, { persist: persistClaude, effort, model: model.model, stream }),cwd,cliTimeout,mergeFallbackIntoUserEnvelope(user, execution?.resumeFallbackPrompt),undefined,sig,{deadlineMs, progress});
     const parsedClaude = parseClaude(output);
     return { ...parsedClaude, sessionId: persistClaude ? parsedClaude.sessionId : null, sessionResumed: false };
   });

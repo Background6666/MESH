@@ -248,3 +248,139 @@ test('DSH text worker has no tool schema, requires exact account model and accep
     assert.equal(bad.error,'response'); assert.equal(bad.input,20); assert.equal(bad.output,1); assert.equal(bad.answer,undefined); stream.pop();
   }
 });
+
+test('DSH 纯文本进度仅上报活动和累计计数，合并高频片段并在结束前补齐',async t=>{
+  const {textRequest}=await import('../src/dsh-text-worker.mjs');
+  const model='deepseek-account/deepseek-flash';
+  const message={op:'message',model,metered:true,limit:100,text:'private prompt'};
+  const events:unknown[]=[];
+  let now=1000;
+  t.mock.method(Date,'now',()=>now);
+  const llm={listModels:async()=>[{provider:'deepseek-account',id:'deepseek-flash'}],
+    async *stream(){
+      yield {type:'block-start',blockType:'reasoning'};
+      for(let i=0;i<100;i++) yield {type:'reasoning-delta',text:'private reasoning'};
+      yield {type:'block-end',block:{type:'reasoning',text:'reasoning snapshot'}};
+      yield {type:'block-start',blockType:'text'};
+      yield {type:'text-delta',text:'  '};
+      assert.deepEqual(events,[{kind:'reasoning'}]);
+      yield {type:'text-delta',text:'好😀'};
+      assert.deepEqual(events.at(-1),{kind:'answer',chars:2});
+      for(const text of ['好😀','好😀呀',' A']) yield {type:'text-delta',text};
+      yield {type:'block-end',block:{type:'text',text:'好😀呀 A'}};
+      for(const outputTokens of [3,3,2,3.5,-1,'99',4]) yield {type:'usage',usage:{outputTokens}};
+      assert.deepEqual(events,[{kind:'reasoning'},{kind:'answer',chars:2},{kind:'tokens',tokens:3}]);
+      now+=1000;
+      yield {type:'text-delta',text:'!'};
+      yield {type:'text-delta',text:'。'};
+      yield {type:'usage',usage:{inputTokens:20,outputTokens:7,cacheReadTokens:5}};
+      yield {type:'finish',reason:{kind:'stop'}};
+    }};
+  const report=(event:unknown)=>{events.push(event);};
+  assert.deepEqual(await textRequest(llm,{op:'catalog'},report),{models:[model]});
+  assert.deepEqual(await textRequest(llm,{...message,metered:false},report),{error:'selection'});
+  assert.deepEqual(events,[]);
+  assert.deepEqual(await textRequest(llm,message,report),
+    {model,answer:'  好😀好😀好😀呀 A!。',input:20,output:7,cached:5});
+  assert.deepEqual(events,[{kind:'reasoning'},{kind:'answer',chars:2},{kind:'tokens',tokens:3},
+    {kind:'answer',chars:6},{kind:'tokens',tokens:4},{kind:'answer',chars:7},{kind:'tokens',tokens:7}]);
+});
+
+test('DSH 进度回调失败、推理或流中断不改变答复与计费',async()=>{
+  const {textRequest}=await import('../src/dsh-text-worker.mjs');
+  const model='deepseek-account/deepseek-flash';
+  const message={op:'message',model,metered:true,limit:100,text:'test'};
+  const events:unknown[]=[];
+  let complete=false;
+  const llm={listModels:async()=>[{provider:'deepseek-account',id:'deepseek-flash'}],
+    async *stream(){
+      yield {type:'block-start',block:{type:'reasoning'}};
+      if(!complete) yield {type:'text-delta',text:'hidden in reasoning block'};
+      else yield {type:'reasoning-delta',text:'hidden'};
+      yield {type:'block-end',blockType:'reasoning'};
+      yield {type:'usage',usage:{inputTokens:23,outputTokens:6}};
+      if(!complete) throw Error('private diagnostic');
+      yield {type:'text-delta',text:'OK'};
+      yield {type:'finish',reason:{kind:'stop'}};
+    }};
+  const bad=await textRequest(llm,message,(event:unknown)=>{events.push(event);throw Error('observer');});
+  assert.deepEqual(events,[{kind:'activity'},{kind:'tokens',tokens:6}]);
+  assert.deepEqual(bad,{model,error:'response',input:23,output:6,cached:null});
+  assert.deepEqual(bad,await textRequest(llm,message));
+  complete=true;
+  assert.deepEqual(await textRequest(llm,message,async()=>{throw Error('observer');}),await textRequest(llm,message));
+});
+
+test('DSH 文本驱动仅在订阅进度时开启 IPC，过滤异常消息并保持取消和超时',async t=>{
+  const {dshText}=await import('../src/text-channel.ts');
+  const {syncBuiltinESMExports}=await import('node:module');
+  const {default:fs}=await import('node:fs');
+  const {default:childProcess}=await import('node:child_process');
+  const {EventEmitter}=await import('node:events');
+  const {PassThrough}=await import('node:stream');
+  const model='deepseek-account/deepseek-flash';
+  const events:unknown[]=[];
+  const channels:string[][]=[];
+  let hold=false;
+  t.after(()=>{t.mock.restoreAll();syncBuiltinESMExports();});
+  t.mock.timers.enable({apis:['setTimeout']});
+  t.mock.method(fs,'existsSync',()=>true);
+  t.mock.method(fs,'statSync',()=>({isFile:()=>true}));
+  t.mock.method(fs,'mkdtempSync',()=>'mock-scratch');
+  t.mock.method(fs,'rmSync',()=>{});
+  t.mock.method(childProcess,'spawn',(_exe:string,_args:string[],opts:{stdio:string[]})=>{
+    channels.push(opts.stdio);
+    const stdin=new PassThrough(), stdout=new PassThrough();
+    const child=Object.assign(new EventEmitter(),{stdin,stdout,kill(){
+      child.emit('message',{kind:'answer',chars:99});
+      child.emit('close',null);
+    }});
+    stdin.on('data',data=>{
+      const input=JSON.parse(data.toString());
+      if(hold) return;
+      for(const event of [null,'raw log',{kind:'log',text:'log'},{kind:'activity',text:'reasoning'},
+        {kind:'answer',chars:2,text:'OK'},{kind:'answer',chars:1},{kind:'answer',chars:128001},
+        {kind:'tokens',tokens:'4'},{kind:'tokens',tokens:3.5},{kind:'tokens',tokens:4,extra:'private'},{kind:'tokens',tokens:4}])
+        child.emit('message',event);
+      stdout.write(JSON.stringify(input.op==='catalog'?{models:[model]}:{model,answer:'OK',input:6,output:4,cached:2})+'\n');
+      child.emit('close',0);
+    });
+    return child;
+  });
+  syncBuiltinESMExports();
+  const report=(event:unknown)=>{events.push(event);throw Error('observer');};
+  assert.deepEqual(await dshText.catalog(),[model]);
+  const plain=await dshText.reply(model,'test',10);
+  assert.deepEqual(plain,{answer:'OK',input:6,output:4,cached:2,toolMode:'platform'});
+  assert.deepEqual(await dshText.reply(model,'test',10,undefined,report),plain);
+  assert.deepEqual(channels.map(stdio=>stdio.includes('ipc')),[false,false,true]);
+  assert.deepEqual(events,[{kind:'activity'},{kind:'answer',chars:2},{kind:'tokens',tokens:4}]);
+  hold=true;
+  const controller=new AbortController();
+  const pending=dshText.reply(model,'test',10,controller.signal,report);
+  controller.abort();
+  await assert.rejects(pending,{code:'RUN_STOPPED'});
+  const timeout=dshText.reply(model,'test',10,undefined,report);
+  t.mock.timers.tick(300000);
+  await assert.rejects(timeout,{code:'TEXT_TIMEOUT'});
+  assert.equal(events.length,3);
+});
+
+test('DSH cannot turn a mislabeled reasoning fragment into a successful visible response',async()=>{
+  const {textRequest}=await import('../src/dsh-text-worker.mjs');
+  const model='deepseek-account/deepseek-flash';
+  const llm={listModels:async()=>[{provider:'deepseek-account',id:'deepseek-flash'}],
+    async *stream(){
+      yield {type:'block-start',block:{type:'reasoning'}};
+      yield {type:'text-delta',text:'hidden'};
+      yield {type:'block-end',blockType:'reasoning'};
+      yield {type:'text-delta',text:'visible'};
+      yield {type:'usage',usage:{inputTokens:10,outputTokens:3}};
+      yield {type:'finish',reason:{kind:'stop'}};
+    }};
+  for(const cb of [undefined,()=>{}]){
+    const reply=await textRequest(llm,{op:'message',model,metered:true,limit:100,text:'test'},cb);
+    assert.equal(reply.answer,'visible');
+    assert.equal(reply.output,3);
+  }
+});

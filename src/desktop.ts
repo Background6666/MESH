@@ -4,6 +4,7 @@ import { accountReadiness } from './account-readiness.ts';
 import { checkClaudeProjectRuntime, checkCodexProjectRuntime, codexProjectGate, requireConnectedCodex, localProjectGate, withProjectStatus } from './project-native.ts';
 import { diagnoseClaudeRuntime } from './agent-diagnostics.ts';
 import { buildDiagnosticExport } from './diagnostic-export.ts';
+import { FaultReports } from './fault-reports.ts';
 import { createServer, request } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { spawn } from 'node:child_process';
@@ -192,6 +193,7 @@ const downloads = new Map<string, { state: string; message: string; percent: num
 let studio: Studio;
 let mobileLink: MobileLink;
 let projectUi: ProjectUi;
+const faultReports = new FaultReports(stateDir);
 let workflow: Workflow;
 let schedules: ScheduleManager;
 let triggers: Triggers;
@@ -848,6 +850,7 @@ const assets = new Map([
   ['/gmail-inbox.css', ['gmail-inbox.css', 'text/css; charset=utf-8']],
   ['/studio.css', ['studio.css', 'text/css; charset=utf-8']],
   ['/studio.js', ['studio.js', 'text/javascript; charset=utf-8']],
+  ['/fault-listener.js', ['fault-listener.js', 'text/javascript; charset=utf-8']],
   ['/diagnostic-report.js', ['diagnostic-report.js', 'text/javascript; charset=utf-8']],
   ['/session-hub.js', ['session-hub.js', 'text/javascript; charset=utf-8']],
   ['/conversation-import.js', ['conversation-import.js', 'text/javascript; charset=utf-8']],
@@ -1007,6 +1010,19 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
       }
     }
     if (!local && mobileAdminPaths.has(path)) return json(res, { error: '请在桌面端管理手机共享。' }, 403);
+    if (path === '/api/fault-reports' || path.startsWith('/api/fault-reports/')) {
+      res.setHeader('Cache-Control','no-store');
+      if (!local || remoteSession) return json(res,{error:'仅本机桌面可查看故障报告。',code:'DESKTOP_ONLY'},403);
+      if (req.method === 'GET' && path === '/api/fault-reports') return json(res,faultReports.list());
+      if (req.method === 'POST') {
+        const input=await body(req);
+        if (path === '/api/fault-reports/read') return json(res,faultReports.read(input.id));
+        if (path === '/api/fault-reports/ack') return json(res,faultReports.ack(input.id));
+        if (path === '/api/fault-reports/open') return json(res,await faultReports.open());
+        if (path === '/api/fault-reports/browser') { faultReports.browser(input); return json(res,{ok:true}); }
+      }
+      return json(res,{error:'请求方法无效。',code:'BAD_REQUEST'},405);
+    }
     if (path === '/api/local-director/models' || path === '/api/local-director/chat') {
       if (!local) return json(res, { error: '请在电脑上的 MESH 中使用本地总监。', code: 'DESKTOP_ONLY' }, 403);
       const controller = new AbortController();
@@ -2075,8 +2091,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
     }
     json(res, { error: '没有这个页面。' }, 404);
   } catch (error) {
-    if (!(error instanceof StudioError)) console.error(error);
-    if (!(error instanceof StudioError)) return json(res, { error: '操作失败，请查看本地日志。' }, 500);
+    if (!(error instanceof StudioError)) {
+      faultReports.capture('server',error);
+      console.error(error);
+      return json(res, { error: '操作失败，请在桌面端查看故障报告。' }, 500);
+    }
     if (error.code === 'SKILL_NOT_FOUND' || error.code === 'BLOCKER_NOT_FOUND') return json(res, { error: error.message, code: error.code }, 404);
     if (error.code === 'PROJECT_EDIT_CONFLICT') return json(res, { error: error.message, code: error.code }, 409);
     if (error.code === 'PAYG_CONFIRM_REQUIRED' && error.meta?.provider === 'deepseek-harness') {
@@ -2135,9 +2154,17 @@ export function startDesktop(options: {
   agentCheckDeps?: Partial<AgentCheckDeps>;
 } = {}) {
   return new Promise<{ studio: Studio; server: typeof app; schedules: ScheduleManager }>((ready, fail) => {
-    app.once('error', fail);
+    const unmonitor=faultReports.monitor();
+    app.once('close',unmonitor);
+    const failed=(error:Error)=>{
+      unmonitor();
+      app.off('close',unmonitor);
+      if((error as NodeJS.ErrnoException).code!=='EADDRINUSE')faultReports.capture('crash',error,'startup');
+      fail(error);
+    };
+    app.once('error', failed);
     app.listen(port, '127.0.0.1', () => {
-      app.off('error', fail);
+      app.off('error', failed);
       try {
         studio = new Studio(resolve(stateDir, options.databaseName ?? 'studio.sqlite'), options.adapters, { root: stateDir, services: options.accountServices });
         textModels = [];
@@ -2146,7 +2173,7 @@ export function startDesktop(options: {
         }
         browserAgent = new BrowserAgent({ allowedTestOrigin: options.browserTestOrigin,
           projectExists: id => Boolean(studio.store.project(id)) });
-        workflow = new Workflow(studio, { browserAgent });
+        workflow = new Workflow(studio, { browserAgent, faultReports });
         projectUi = new ProjectUi(studio);
         schedules = new ScheduleManager(studio, workflow);
         triggers = new Triggers(studio, (projectId, task, runOptions) => workflow.start(projectId, task, undefined, undefined, runOptions));
@@ -2214,6 +2241,7 @@ export function startDesktop(options: {
         }
         ready({ studio, server: app, schedules });
       } catch (error) {
+        faultReports.capture('crash',error,'startup');
         schedules?.stop();
         triggers?.stop();
         gmailInbox?.close();

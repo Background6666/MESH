@@ -1,8 +1,15 @@
 # MESH Desktop Beta
 
-**Windows source preview · v1.8.30-beta.1**
+**Windows source preview · v1.8.34-beta.1**
 
 MESH is a local workspace for coordinating AI agents on Windows. Give a task to one agent or a team, see what each member did, and review the results. If a run stalls, you can pause it, replace a member, or pick it up again after a restart.
+
+### What's new in this Beta
+
+- Open **Fault reports** on the desktop home or project page to preview, copy, or export a plain-text report. After an unexpected exit, the next launch offers a link to the report if MESH managed to save one.
+- The desktop keeps up to 50 reports in the data folder's `crash-reports` directory. Reports stay on the computer. They omit prompts, answer text, account credentials, raw exception messages, and absolute paths. Review a report before sharing it.
+- Deadline reports distinguish partial output from runs with no recorded answer text. Progress signals alone cannot tell you whether a model is still reasoning. If the input is too long, MESH reports its size and the selected limit before starting a run.
+- When a direct task explicitly asks for file contents and the agent only returns write instructions, MESH can request a follow-up within the existing call budget. For one named, changed project file of up to 4 KiB, it checks read permission before including the saved text in the next tool response.
 
 ### Claude Code model selection
 
@@ -132,6 +139,8 @@ Keep the local port private. Leave credentials, project conversations, the data 
 | `node test/verify-all.mjs --fast --studio-shards 3` | Offline desktop regression suite with Node.js 24 and Git |
 
 The ZIP includes a Windows command launcher for local Beta installation. Mobile builds, relay deployment and the installed production service are separate. The portable launcher alone does not migrate data across renamed folders.
+
+If you have a fault report, include its error code and the relevant redacted lines.
 
 To [report a problem](https://github.com/Background6666/MESH/issues), include your Windows and Node.js versions, how you connected the model, the shortest steps to reproduce the problem, and what you expected to happen.
 

@@ -195,7 +195,17 @@ export type RunWorktree = {
 export type SessionCumulativeUsage = { input: number; output: number; cached: number };
 export type Model = ModelSettings & { id: string };
 export type CodexProjectBinding = { id: string; pool: string; home: string };
+export type ModelProgressEvent =
+  | { kind:'client_write' }
+  | { kind:'activity' }
+  | { kind:'reasoning' }
+  | { kind:'answer'; chars:number }
+  | { kind:'tokens'; tokens:number };
+
 export type ModelExecution = {
+  onProgress?: (event:ModelProgressEvent)=>void;
+  // Absolute time owned by the workflow's cancellation timer for a timed, solo read-only reply.
+  cliDeadlineMs?: number;
   baseUrl?: string;
   manualModels?: string[];
   codexHome?: string;
