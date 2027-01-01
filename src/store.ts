@@ -49,6 +49,7 @@ function normalizeStaffingPool(data: { mode?: unknown; candidates?: unknown; fil
   return { mode, candidates, ...(mode === 'pool' && data.fillAll === true ? { fillAll: true } : {}) };
 }
 const projectFromRow = ({ staffingPoolJson, ...row }: ProjectRow): Project => ({
+  enableReview: false, enableSummary: false, allowedExternalPaths: [], pluginManifests: [],
   ...row,
   autoStaffing: row.autoStaffing === 1,
   autoFallbackAccounts: row.autoFallbackAccounts === 1,

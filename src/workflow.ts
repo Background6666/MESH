@@ -513,6 +513,8 @@ export type RunCheckpointState = {
   smartPlan?: { team: boolean; workers: string[]; picks: Record<string, AccountBinding>; summary: string };
   checkMode?: CheckMode;
   reviewerAtStart?: string | null;
+  enableReview?: boolean;
+  enableSummary?: boolean;
   serialEngineeringFallback?: boolean;
   overlapAgreements?: OverlapAgreement[];
   pendingOverlap?: { signature: string; proposal: OverlapProposal };
@@ -3609,7 +3611,9 @@ export class Workflow {
       ? runOptions.executionMode
       : 'auto';
     checkpointState.checkMode = checkMode;
-    checkpointState.reviewerAtStart = checkMode === 'self' ? null : reviewer?.id ?? null;
+    checkpointState.enableReview = checkMode !== 'project' || (runOptions?.enableReview !== undefined ? Boolean(runOptions.enableReview) : (project.enableReview === true || Boolean(reviewer)));
+    checkpointState.enableSummary = runOptions?.enableSummary ?? project.enableSummary ?? false;
+    checkpointState.reviewerAtStart = !checkpointState.enableReview || checkMode === 'self' ? null : reviewer?.id ?? null;
     checkpointState.allowNativeSubagents = Boolean(runOptions?.allowNativeSubagents);
     checkpointState.allowHostWide = permissionLevel === 'full_access' && runOptions?.allowHostWide === true;
     checkpointState.requirePlanApproval = Boolean(runOptions?.requirePlanApproval);
@@ -5538,7 +5542,7 @@ export class Workflow {
             ? promptText.slice(0,timerSlice.start) + promptText.slice(timerSlice.start + timerSlice.text.length) : promptText;
           const inputKey = directRead
             ? readonlyKey([projectId, id, taskKey, member, model, fallback?.primary, state.smartPlan?.picks[member.id],
-              activeProject.goal, activeProject.instructions, activeProject.name, workDir, getPolicy(), budget.tier,
+              activeProject.goal, (activeProject.instructions ?? '') + pluginContext(activeProject, workDir), activeProject.name, workDir, getPolicy(), budget.tier,
               state.requestedToolMode, state.checkMode, state.reviewerAtStart, state.disallowPayg, state.combinedPrompt,
               state.revision, state.appliedSteers, state.memberControls?.[member.id], trustedProtocolChannel, state.deadlineAt],
               keyPrompt, envelope) : '';
@@ -8722,7 +8726,10 @@ export class Workflow {
       let testsMissing = false;
       let testNote = '';
       const testTimeoutMs = this.selfVerifyTimeoutMs ?? (state.iterationBindings ? 1_800_000 : 600_000);
-      const testPaths = discoverTestPaths(workDir);
+      const { quickTests } = await import('./project-tools.ts');
+      const discoveredTests = discoverTestPaths(workDir);
+      const testPaths = discoveredTests.includes('test/project-tools.test.ts')
+        ? quickTests(discoveredTests, [...changedPaths]) : discoveredTests;
       const testLabel = testPaths.join(' ');
       if (testPaths.length) {
         const verifiedTree = snapshotTree ?? (await captureGitTree(workDir).catch(() => null) ?? undefined);
@@ -8977,11 +8984,11 @@ export class Workflow {
 
     if (!checker) {
       if (state.missing.length) throw new StudioError('TEAM_INCOMPLETE', `有未完成的任务：${state.missing.join('、')}`);
-      let challenge = await crossFamilyChallenge();
+      let challenge = state.enableReview ? await crossFamilyChallenge() : '';
       while (hasPendingSteer()) {
         candidate = await applyRemainingSteers(candidate);
         delete state.crossFamilyChallenge;
-        challenge = await crossFamilyChallenge();
+        challenge = state.enableReview ? await crossFamilyChallenge() : '';
       }
       if (localDelivery) {
         const prior = this.studio.store.deliverables(projectId, id)[0];

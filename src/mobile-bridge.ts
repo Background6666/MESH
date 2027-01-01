@@ -513,6 +513,14 @@ export class BlockerHub {
     }
   }
 
+  clearResolved(projectId: string): number {
+    let count = 0;
+    for (const [id, event] of this.resolvedHistory) {
+      if (event.projectId === projectId && this.resolvedHistory.delete(id)) count++;
+    }
+    return count;
+  }
+
   recentResolved(projectId?: string): BlockerEvent[] {
     const all = [...this.resolvedHistory.values()];
     return projectId ? all.filter(b => b.projectId === projectId) : all;

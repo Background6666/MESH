@@ -64,6 +64,8 @@ export type ExecutionMode = 'auto' | 'fast_direct' | 'team' | 'smart';
 export type CheckMode = 'project' | 'self' | 'independent';
 
 export type RunOptions = {
+  enableReview?: boolean;
+  enableSummary?: boolean;
   /** Only the desktop iteration coordinator sets this. Never taken from a dispatch request. */
   iterationBindings?: Record<string, AccountBinding>;
   /** Internal runner entry only. The public desktop API does not deserialize this. */
@@ -238,6 +240,10 @@ export type StaffingPoolMode = 'auto' | 'pool';
 // fillAll: when reinforcement is triggered, every usable candidate joins once, in the creator's order (bounded by seats).
 export type StaffingPool = { mode: StaffingPoolMode; candidates: AccountBinding[]; fillAll?: boolean };
 export type Project = {
+  enableReview?: boolean;
+  enableSummary?: boolean;
+  allowedExternalPaths?: string[];
+  pluginManifests?: string[];
   id: string;
   name: string;
   goal: string;

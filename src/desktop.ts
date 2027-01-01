@@ -1993,7 +1993,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, onMobile
           ...(input.toolMode === undefined ? {} : { toolMode: normalizeToolMode(input.toolMode) }),
           ...(input.executionMode === 'fast_direct' || input.executionMode === 'team' || input.executionMode === 'auto' || input.executionMode === 'smart'
             ? { executionMode: input.executionMode as 'auto' | 'fast_direct' | 'team' | 'smart' } : {}),
-          ...(input.checkMode === 'project' || input.checkMode === 'self' || input.checkMode === 'independent'
+          ...(typeof input.enableReview === 'boolean' ? { enableReview: input.enableReview } : {}),
+      ...(typeof input.enableSummary === 'boolean' ? { enableSummary: input.enableSummary } : {}),
+      ...(input.checkMode === 'project' || input.checkMode === 'self' || input.checkMode === 'independent'
             ? { checkMode: input.checkMode as 'project' | 'self' | 'independent' } : {}),
         };
         return json(res, workflow.replay(replayRun[1], replayRun[2], runOptions), 202);
