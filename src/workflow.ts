@@ -5963,7 +5963,7 @@ export class Workflow {
           const evidenceRequest = { projectId, runId: id, memberId: member.id };
           const isolatedNativeWork = state.requestedToolMode === 'native_full' && allowTools && !isHostWide()
             && Boolean(askOpts?.isolated?.dir || this.worktrees.executionPath(projectId, id));
-          const MAX_TOOL_ROUNDS = isolatedNativeWork ? 30 : (useChatMessages ? 28 : 20);
+          const MAX_TOOL_ROUNDS = isolatedNativeWork ? 48 : (useChatMessages ? 44 : 40);
 
           // Execute platform tool directives in document order.
           for (let toolRound = 0; toolRound < MAX_TOOL_ROUNDS; toolRound++) {
