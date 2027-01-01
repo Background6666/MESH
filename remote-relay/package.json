@@ -1,0 +1,7 @@
+{
+  "name": "mesh-mobile-relay",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test smoke.test.mjs" },
+  "devDependencies": { "miniflare": "4.20260730.0" }
+}

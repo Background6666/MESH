@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MESH 小组</title>
+  <link rel="stylesheet" href="/team.css">
+  <script type="module" src="/team.js"></script>
+</head>
+<body>
+  <header><strong>MESH 小组</strong><span id="account"></span><button id="logout" hidden>退出登录</button></header>
+  <main>
+    <p id="feedback" role="status"></p>
+    <form id="auth" hidden>
+      <h1>进入小组服务器</h1>
+      <label>账号 <input name="username" required maxlength="40" autocomplete="username"></label>
+      <label>密码 <input name="password" type="password" required minlength="12" maxlength="256" autocomplete="current-password"></label>
+      <label id="invite-auth">注册所用邀请码 <input name="invite" autocomplete="off" maxlength="43"></label>
+      <label id="setup" hidden>首个账号的设置码 <input name="setupCode" type="password" autocomplete="off"></label>
+      <button type="submit" name="mode" value="login">登录</button>
+      <button type="submit" name="mode" value="register">注册</button>
+    </form>
+    <div id="workspace" hidden>
+      <aside>
+        <h2>我的项目</h2>
+        <ul id="projects"></ul>
+        <form id="create"><label>项目名称 <input name="title" required maxlength="120"></label><button>创建项目</button></form>
+        <form id="redeem"><label>邀请码 <input name="invite" required maxlength="43" autocomplete="off"></label><button>接受邀请</button></form>
+      </aside>
+      <section id="project" hidden>
+        <h1 id="project-title"></h1>
+        <section id="reminders" aria-labelledby="reminders-title" hidden>
+          <h2 id="reminders-title">提醒</h2>
+          <p id="pending-summary"></p>
+          <ul id="reminder-list" aria-live="polite"></ul>
+          <button type="button" id="reminders-clear">全部知道了</button>
+        </section>
+        <section id="ai-chat" aria-labelledby="ai-chat-title" hidden>
+          <h2 id="ai-chat-title">我的 AI 私聊</h2>
+          <p class="hint">私聊全文只有你自己能看到，项目创建者只能看到会话数量和时间。消息在创建者授权的执行电脑上由本机 AI 回答，执行电脑的调用记录由创建者保管。私聊 AI 不读取也不修改文件；要改文件，请把回答分享为任务提案或交给 AI Boss。</p>
+          <ul id="ai-sessions" aria-label="我的私聊会话"></ul>
+          <form id="ai-new"><label>会话名称 <input name="title" maxlength="120" placeholder="新的私聊"></label><button>新建私聊</button></form>
+          <form id="ai-new-shared" hidden>
+            <h3>多人 + 多 AI 共享会话</h3>
+            <p class="hint">只有项目创建者能开房并授权成员。所选 AI 会依次看到同一段 MESH 对话；调用只在创建者授权的执行电脑上进行，且保持只读。</p>
+            <label>会话名称 <input name="title" maxlength="120" placeholder="AI 讨论室"></label>
+            <label>授权成员（可多选） <select name="people" multiple size="5"></select></label>
+            <label>参与 AI（至少两个） <select name="agents" multiple size="5"></select></label>
+            <button>创建共享会话</button>
+          </form>
+          <div id="ai-thread" hidden>
+            <h3 id="ai-thread-title"></h3>
+            <ul id="ai-turns" aria-label="私聊消息" aria-live="polite"></ul>
+            <form id="ai-send"><label>发给 AI <textarea name="message" required maxlength="4000"></textarea></label><button>发送</button></form>
+            <form id="ai-share" hidden>
+              <label>分享内容（可先编辑） <textarea name="text" required maxlength="4000"></textarea></label>
+              <label>分享为 <select name="kind"><option value="message">小组发言</option><option value="proposal">任务提案</option><option value="boss">交给 AI Boss</option></select></label>
+              <button>确认分享</button>
+              <button type="button" id="ai-share-cancel">取消</button>
+            </form>
+          </div>
+          <details id="ai-others" hidden><summary>成员私聊概况（仅数量和时间）</summary><ul></ul></details>
+        </section>
+        <section id="boss" aria-labelledby="boss-title" hidden>
+          <h2 id="boss-title">AI Boss 协调</h2>
+          <p id="boss-status"></p>
+          <button type="button" id="boss-toggle" hidden></button>
+          <ul id="boss-items" aria-label="提交给 AI Boss 的需求"></ul>
+          <form id="boss-submit" hidden><label>提交需求 <textarea name="text" required maxlength="4000"></textarea></label><button>交给 AI Boss</button></form>
+          <button type="button" id="boss-plan" hidden>请 AI Boss 协调这些需求</button>
+          <div id="boss-rounds"></div>
+        </section>
+        <div id="manage" hidden>
+          <h2>邀请成员</h2>
+          <form id="invite">
+            <label>受邀账号名 <input name="username" required maxlength="40" autocomplete="off"></label>
+            <label>角色 <select name="role"><option value="viewer">查看者</option><option value="contributor">协作者</option><option value="reviewer">审阅者</option></select></label>
+            <button>生成邀请码</button>
+          </form>
+          <p id="invitation" role="status"></p>
+          <h2>小组 AI 连接</h2>
+          <p class="hint">给外部 AI 客户端发放凭证，只能读取和发布本项目的小组讨论，不能执行任务、审批、修改文件或管理成员。可随时撤销。</p>
+          <form id="connector-create">
+            <label>连接名称 <input name="label" required maxlength="48" autocomplete="off" placeholder="例如 讨论助手"></label>
+            <button>创建连接</button>
+          </form>
+          <div id="connector-secret" hidden>
+            <p id="connector-secret-info" role="status"></p>
+            <code id="connector-token"></code>
+            <button type="button" id="connector-copy">复制凭证</button>
+            <button type="button" id="connector-clear">清除凭证显示</button>
+          </div>
+          <p id="connectors-empty" class="hint" hidden>还没有创建讨论连接。</p>
+          <ul id="connectors" aria-label="小组 AI 连接"></ul>
+        </div>
+        <h2>项目成员</h2>
+        <ul id="members"></ul>
+        <h2>小组讨论</h2>
+        <ul id="messages" aria-label="小组讨论"></ul>
+        <form id="message">
+          <label>发言 <textarea name="message" required maxlength="4000"></textarea></label><button>发布发言</button>
+        </form>
+        <h2>任务提案</h2>
+        <ul id="proposals"></ul>
+        <form id="propose">
+          <label>任务说明 <textarea name="title" required maxlength="4000"></textarea></label><button>提交提案</button>
+        </form>
+        <h2>项目执行</h2>
+        <p id="runner-status"></p>
+        <form id="runner-bind" hidden>
+          <label>授权电脑名称 <input name="label" required maxlength="100"></label>
+          <button>生成电脑配对码</button>
+        </form>
+        <p id="runner-setup" role="status"></p>
+        <div id="runner-controls"></div>
+        <form id="queue-task" hidden>
+          <label>来源 <select name="proposalId" id="task-proposal"><option value="">新任务</option></select></label>
+          <label>任务说明 <textarea name="prompt" maxlength="4000"></textarea></label>
+          <label>工作模式 <select name="mode"><option value="fast_direct">极速直通</option><option value="team">团队分工</option><option value="auto">自动</option></select></label>
+          <label>成果检查 <select name="checkMode"><option value="project">项目默认</option><option value="self">同一 AI 自检</option><option value="independent">独立复核</option></select></label>
+          <button>提交到执行队列</button>
+        </form>
+        <ul id="execution-tasks" aria-label="项目执行任务"></ul>
+        <details id="audit"><summary>项目审计</summary><ul></ul></details>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

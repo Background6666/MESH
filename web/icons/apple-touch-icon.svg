@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240">
+  <defs>
+    <linearGradient id="meshGradA" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f6640"/>
+      <stop offset="55%" stop-color="#28a875"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </linearGradient>
+    <linearGradient id="meshGradB" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#7cd4b0"/>
+      <stop offset="55%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#157a4e"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="228" height="228" rx="48" fill="#ffffff" stroke="#d5e5db" stroke-width="4"/>
+  <path d="M 52 178 L 52 62 Q 52 46 65 56 L 120 104 L 175 56 Q 188 46 188 62 L 188 178" fill="none" stroke="url(#meshGradA)" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 58 60 L 120 172 L 182 60" fill="none" stroke="url(#meshGradB)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" opacity="0.88"/>
+  <circle cx="120" cy="106" r="8" fill="#dff5ea" stroke="#157a4e" stroke-width="3"/>
+  <circle cx="88" cy="134" r="8" fill="#dff5ea" stroke="#28a875" stroke-width="3"/>
+  <circle cx="152" cy="134" r="8" fill="#e5f0ff" stroke="#2563eb" stroke-width="3"/>
+  <circle cx="120" cy="172" r="8" fill="#dff5ea" stroke="#157a4e" stroke-width="3"/>
+</svg>

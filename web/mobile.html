@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="MESH · 脉思">
+  <meta name="format-detection" content="telephone=no">
+  <meta name="theme-color" content="#157a4e">
+  <title>MESH · 脉思 · 移动版</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" href="/icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="/mobile.css">
+</head>
+<body>
+  <div id="boot-screen" class="boot-screen" aria-live="polite">
+    <div class="boot-orbit-stage">
+      <img class="boot-cover-mark" src="/icons/apple-touch-icon.png" alt="MESH · 脉思" width="168" height="168">
+      <svg class="boot-orbit-svg" viewBox="0 0 240 240" aria-hidden="true">
+        <defs>
+          <filter id="mOrbSharp" x="-120%" y="-120%" width="340%" height="340%">
+            <feGaussianBlur stdDeviation="2.4" result="blur"/>
+            <feMerge>
+              <feMergeNode in="blur"/>
+              <feMergeNode in="SourceGraphic"/>
+            </feMerge>
+          </filter>
+          <filter id="mOrbBack" x="-160%" y="-160%" width="420%" height="420%">
+            <feGaussianBlur stdDeviation="4.6"/>
+          </filter>
+        </defs>
+        <g id="boot-splash-nodes">
+          <g data-node="0"><circle class="boot-n-ring" cx="120.3" cy="111.9" r="9.5" fill="none" stroke="#299C76" stroke-width="1.8" opacity="0"/><circle class="boot-n-glow" cx="120.3" cy="111.9" r="6.5" fill="#ffffff" opacity="0"/></g>
+          <g data-node="1"><circle class="boot-n-ring" cx="84.3" cy="135.2" r="9.5" fill="none" stroke="#168055" stroke-width="1.8" opacity="0"/><circle class="boot-n-glow" cx="84.3" cy="135.2" r="6.5" fill="#ffffff" opacity="0"/></g>
+          <g data-node="2"><circle class="boot-n-ring" cx="120.3" cy="183.0" r="9.5" fill="none" stroke="#4BB69B" stroke-width="1.8" opacity="0"/><circle class="boot-n-glow" cx="120.3" cy="183.0" r="6.5" fill="#ffffff" opacity="0"/></g>
+          <g data-node="3"><circle class="boot-n-ring" cx="155.9" cy="135.8" r="9.5" fill="none" stroke="#2668CF" stroke-width="1.8" opacity="0"/><circle class="boot-n-glow" cx="155.9" cy="135.8" r="6.5" fill="#ffffff" opacity="0"/></g>
+        </g>
+        <g id="boot-splash-orbs"></g>
+      </svg>
+    </div>
+    <div class="boot-wordmark-wrap" id="boot-wordmark-wrap">
+      <svg class="boot-wordmark-svg" viewBox="0 0 222 32" role="img" aria-label="MESH">
+        <defs>
+          <linearGradient id="mWmM" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#0C5D3D"/><stop offset="100%" stop-color="#178157"/></linearGradient>
+          <linearGradient id="mWmE" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#1E8B66"/><stop offset="100%" stop-color="#35AE89"/></linearGradient>
+          <linearGradient id="mWmS" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3FA98D"/><stop offset="100%" stop-color="#60C2A8"/></linearGradient>
+          <linearGradient id="mWmH" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#1E5AC2"/><stop offset="100%" stop-color="#387CE4"/></linearGradient>
+        </defs>
+        <path fill="url(#mWmM)" d="M 0 30 L 0 4.5 Q 0 2 2.8 2 L 12.2 2 Q 14.3 2 15.8 4.2 L 24.5 17.2 L 33.2 4.2 Q 34.7 2 36.8 2 L 46.2 2 Q 49 2 49 4.5 L 49 30 L 38 30 L 38 14 L 27.6 28.4 Q 26.2 30 24.5 30 Q 22.8 30 21.4 28.4 L 11 14 L 11 30 Z"/>
+        <g fill="url(#mWmE)">
+          <rect x="61" y="2" width="11.5" height="28" rx="2.2"/>
+          <rect x="61" y="2" width="42" height="7" rx="2.2"/>
+          <rect x="61" y="12.5" width="35.5" height="7" rx="2"/>
+          <rect x="61" y="23" width="42" height="7" rx="2.2"/>
+        </g>
+        <path fill="url(#mWmS)" d="M 157 2 Q 159 2 159 4 L 159 6.8 Q 159 8.8 157 8.8 L 127.5 8.8 Q 125.8 8.8 125.8 10.4 L 125.8 11 Q 125.8 12.6 127.5 12.6 L 149.5 12.6 Q 159 12.6 159 19.6 L 159 22.8 Q 159 30 149.5 30 L 117 30 Q 115 30 115 28 L 115 25.2 Q 115 23.2 117 23.2 L 146.5 23.2 Q 148.2 23.2 148.2 21.6 L 148.2 21 Q 148.2 19.4 146.5 19.4 L 124.5 19.4 Q 115 19.4 115 12.4 L 115 9.2 Q 115 2 124.5 2 Z"/>
+        <g fill="url(#mWmH)">
+          <rect x="172" y="2" width="11.5" height="28" rx="2.2"/>
+          <rect x="207.5" y="2" width="11.5" height="28" rx="2.2"/>
+          <rect x="178" y="12.5" width="35" height="7" rx="1.5"/>
+        </g>
+      </svg>
+    </div>
+    <div class="boot-phrase" id="boot-splash-phrase" aria-label="Multi-AI Empowering Simple Human-work">
+      <span class="boot-word"><span class="boot-init boot-grad boot-g1">M</span><span class="boot-rest boot-grad boot-g1">ulti-AI</span></span>
+      <span class="boot-word"><span class="boot-init boot-grad boot-g2">E</span><span class="boot-rest boot-grad boot-g2">mpowering</span></span>
+      <span class="boot-word"><span class="boot-init boot-grad boot-g3">S</span><span class="boot-rest boot-grad boot-g3">imple</span></span>
+      <span class="boot-word"><span class="boot-init boot-grad boot-g4">H</span><span class="boot-rest boot-grad boot-g4">uman-work</span></span>
+    </div>
+    <div class="boot-cn">脉思 · 多 AI 协同</div>
+    <div class="boot-sub">正在检查连接状态…</div>
+  </div>
+
+  <section id="pair-screen" class="pair-screen" hidden aria-label="配对电脑端 MESH · 脉思">
+    <div class="pair-card">
+      <div class="pair-brand">
+        <img class="brand-mark" src="/icons/apple-touch-icon.png" alt="MESH · 脉思" width="60" height="60">
+        <h1>连接电脑端 MESH · 脉思</h1>
+        <p class="pair-subtitle">请输入电脑端「手机端」弹窗中的 6 位配对码</p>
+      </div>
+
+      <div id="pair-notice" class="inline-alert" role="alert" hidden></div>
+
+      <form id="pair-form" class="pair-form" autocomplete="off">
+        <label class="field-label" for="pair-code">6 位配对码</label>
+        <input
+          id="pair-code"
+          class="pair-code-input"
+          type="text"
+          inputmode="numeric"
+          pattern="[0-9]{6}"
+          maxlength="6"
+          autocomplete="one-time-code"
+          placeholder="000000"
+          aria-label="6 位配对码"
+          required
+        >
+
+        <label class="field-label" for="pair-device">设备名称（可选）</label>
+        <input
+          id="pair-device"
+          class="text-input"
+          type="text"
+          maxlength="40"
+          placeholder="例如：iPhone Safari"
+        >
+
+        <button id="pair-submit" class="btn-primary btn-block" type="submit" disabled>
+          连接设备
+        </button>
+      </form>
+
+      <div id="pair-pwa-tip" class="pwa-tip" hidden>
+        <div class="pwa-tip-title">添加到 iPhone 主屏幕</div>
+        <div class="pwa-tip-body">点击 Safari 底部「分享」按钮，选择「添加到主屏幕」，即可全屏启动 MESH · 脉思。</div>
+      </div>
+      <div class="pair-foot">MESH · 脉思 <span id="pair-version">v1.7.0</span> · 仅限同一局域网使用</div>
+    </div>
+  </section>
+
+  <div id="app-shell" class="app-shell" hidden>
+    <header id="top-bar" class="top-bar">
+      <div class="top-bar-inner">
+        <button id="project-pill" class="project-pill" type="button" aria-label="切换项目">
+          <span class="project-pill-dot" aria-hidden="true"></span>
+          <span id="project-pill-name" class="project-pill-name">加载中…</span>
+          <span class="project-pill-chevron" aria-hidden="true">▾</span>
+        </button>
+        <div class="top-bar-actions">
+          <span id="conn-badge" class="conn-badge">已连接</span>
+          <button id="alert-toggle-btn" class="icon-btn alert-bell-btn" type="button" aria-label="强提醒与声音设置" title="提醒设置">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
+              <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+            </svg>
+            <span id="alert-bell-dot" class="icon-btn-dot" hidden></span>
+          </button>
+          <button id="refresh-btn" class="icon-btn" type="button" aria-label="刷新数据" title="刷新">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+              <path d="M21 3v6h-6"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <div id="global-blocker-strip" class="global-blocker-strip" hidden role="region" aria-label="待处理卡点提醒">
+      <div class="global-blocker-strip-main">
+        <span id="global-blocker-strip-badge" class="pill pill-red">需处理</span>
+        <span id="global-blocker-strip-text" class="global-blocker-strip-text"></span>
+      </div>
+      <button id="global-blocker-strip-btn" class="btn-danger btn-sm" type="button">立即处理</button>
+    </div>
+
+    <main id="tab-content" class="tab-content" aria-live="polite"></main>
+
+    <nav id="tab-bar" class="tab-bar" aria-label="底部导航">
+      <button class="tab-item active" type="button" data-tab="projects" aria-current="page">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="7" height="7" rx="1.5"/>
+          <rect x="14" y="4" width="7" height="7" rx="1.5"/>
+          <rect x="3" y="14" width="7" height="7" rx="1.5"/>
+          <rect x="14" y="14" width="7" height="7" rx="1.5"/>
+        </svg>
+        <span class="tab-label">项目</span>
+      </button>
+      <button class="tab-item" type="button" data-tab="progress">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="22 12 18 12 15 20 9 4 6 12 2 12"/>
+        </svg>
+        <span class="tab-label">进度</span>
+        <span id="tab-progress-dot" class="tab-badge-dot" hidden></span>
+      </button>
+      <button class="tab-item" type="button" data-tab="dispatch">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M22 2 11 13"/>
+          <path d="M22 2 15 22 11 13 2 9 22 2z"/>
+        </svg>
+        <span class="tab-label">发任务</span>
+      </button>
+      <button class="tab-item" type="button" data-tab="schedules">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="13" r="8"/>
+          <path d="M12 9v4l2.5 1.5"/>
+          <path d="M5 3 2 6"/>
+          <path d="m22 6-3-3"/>
+        </svg>
+        <span class="tab-label">定时</span>
+      </button>
+      <button class="tab-item" type="button" data-tab="quota">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3a9 9 0 1 0 9 9"/>
+          <path d="M12 3v9l6.36-6.36"/>
+        </svg>
+        <span class="tab-label">额度</span>
+      </button>
+    </nav>
+  </div>
+
+  <div id="sheet-backdrop" class="sheet-backdrop" hidden>
+    <div id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-header">
+        <h2 id="sheet-title" class="sheet-title"></h2>
+        <button id="sheet-close" class="sheet-close" type="button" aria-label="关闭">关闭</button>
+      </div>
+      <div id="sheet-body" class="sheet-body"></div>
+    </div>
+  </div>
+
+  <div id="blocker-modal-backdrop" class="blocker-backdrop" hidden>
+    <div id="blocker-modal" class="blocker-modal" role="alertdialog" aria-modal="true" aria-labelledby="blocker-modal-title" aria-describedby="blocker-modal-detail" data-kind="">
+      <div class="blocker-modal-head">
+        <span id="blocker-modal-badge" class="blocker-kind-badge">需处理</span>
+        <span id="blocker-modal-queue" class="blocker-queue-badge" hidden>1 / 1</span>
+      </div>
+      <div id="blocker-modal-meta" class="blocker-modal-meta"></div>
+      <h2 id="blocker-modal-title" class="blocker-modal-title"></h2>
+      <div id="blocker-modal-detail" class="blocker-modal-detail"></div>
+      <div id="blocker-modal-hint" class="blocker-modal-hint" hidden></div>
+      <div id="blocker-modal-actions" class="blocker-modal-actions"></div>
+      <div class="blocker-modal-foot">
+        <button id="blocker-notify-enable-btn" class="btn-ghost btn-sm" type="button" hidden>开启系统通知与提示音</button>
+        <button id="blocker-later-btn" class="blocker-later-btn" type="button" data-blocker-action="later">稍后处理</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/mobile.js" type="module"></script>
+</body>
+</html>

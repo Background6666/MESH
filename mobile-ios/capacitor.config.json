@@ -1,0 +1,11 @@
+{
+  "appId": "com.aistudio.mobile",
+  "appName": "MESH",
+  "webDir": "dist",
+  "server": { "iosScheme": "capacitor" },
+  "ios": {
+    "contentInset": "automatic",
+    "preferredContentMode": "mobile",
+    "backgroundColor": "#f4f8f5"
+  }
+}
